@@ -10,6 +10,7 @@
 #include "dl_packet_buffer.hpp"
 #include "endian.h"
 #include "pfcp_pdr.hpp"
+#include "pfcp_switch.hpp"
 #include "upf_dldr_report.hpp"
 #include "upf_n4.hpp"
 #include "logger.hpp"
@@ -19,6 +20,7 @@ using namespace pfcp;
 using namespace oai::upf::app;
 
 extern oai::config::upf_config upf_cfg;
+extern pfcp_switch* pfcp_switch_inst;
 
 //------------------------------------------------------------------------------
 // 3GPP TS 29.244 V17.10.0 §8.2.2 — PDI source interface = ACCESS (uplink
@@ -179,11 +181,19 @@ void pfcp_pdr::notify_cp_requested(
   Logger::upf_n4().trace("notify_cp_requested()");
 
   // Built by the shared helper, so that the eBPF datapath sends exactly the
-  // same message (see upf_dldr_report.hpp).
-  pfcp::pfcp_session_report_request h = oai::upf::app::make_dldr_report(pdr_id);
+  // same message (see upf_dldr_report.hpp). tx_qfi is the QFI this rule
+  // writes into downlink GTP-U packets (-1 if none). The report includes it so
+  // that the SMF knows which QoS flow the waiting data belongs to.
+  pfcp::pfcp_session_report_request h =
+      oai::upf::app::make_dldr_report(pdr_id, tx_qfi);
 
+  // A Session Modification, handled on another thread (TASK_UPF_APP), can
+  // change cp_fseid while this DL thread reads it, so get_cp_fseid() copies
+  // it under a lock. get_cp_fseid_by_up_seid() also locks, but it would open
+  // a second RCU read section on this thread, and closing that one would also
+  // end the section this DL path is still inside.
   if (upf_n4::enqueue_session_report_request(
-          session->cp_fseid, h,
+          pfcp_switch_inst->get_cp_fseid(*session), h,
           dl_data_report_origin{local_seid, pdr_id.rule_id}) ==
       session_report_enqueue_result::queued)
     return;

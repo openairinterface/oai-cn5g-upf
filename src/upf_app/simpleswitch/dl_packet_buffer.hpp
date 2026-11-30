@@ -51,18 +51,22 @@ struct dl_signals {
   bool buff_pdr_removed = false;
   /// a Remove FAR IE deleted a FAR with Apply Action BUFF
   bool buff_far_removed = false;
-  /// an Update FAR IE changed a FAR from BUFF to FORW (§5.2.4.2)
+  /// buffering ended and the packets can now be sent (§5.2.4.2): an Update
+  /// FAR IE switched a FAR from BUFF to FORW, or an Update PDR IE moved a
+  /// buffering PDR onto a FAR that forwards
   bool buff_to_forw = false;
 };
 
 /**
  * @brief The verdict, as a pure function of the signals.
  *
- * - FLUSH: an Update FAR turned the buffering FAR into FORW (TS 29.244
- *   §5.2.4.2: buffered packets are dropped or forwarded), or the buffering FAR
- *   was removed (OAI SMF convention: it removes the paging FAR and creates the
- *   new rules in the same message). FLUSH wins over Remove PDR, which the OAI
- *   SMF sends in the same message.
+ * - FLUSH: buffering ended and the packets can be sent. This happens when:
+ *   - an Update FAR turned the buffering FAR into FORW, or
+ *   - an Update PDR moved the buffering PDR onto a FAR that forwards, or
+ *   - the buffering FAR was removed. The OAI SMF ends buffering this way: it
+ *     removes the paging FAR and creates the new rules in the same message.
+ *   (TS 29.244 §5.2.4.2: buffered packets are dropped or forwarded.) FLUSH
+ *   wins over Remove PDR, which the OAI SMF sends in the same message.
  * - DISCARD: the buffering PDR was removed, or no buffering PDR is left.
  * - KEEP: anything else.
  *
@@ -440,8 +444,11 @@ class dl_packet_buffer {
       r.gen++;
       if (verdict == dl_verdict::keep) {
         dl_fifo kept;
-        // An Update PDR gives the rule a new rule_uid, so its held packets are
-        // no longer listed and are dropped here (docs/PAGING.md, Limitations).
+        // An Update PDR replaces the rule with a copy that has a new
+        // rule_uid. Packets held under the old rule_uid match no buffering
+        // rule any more, so they are dropped here. If the Update PDR moved the
+        // rule onto a forwarding FAR, the verdict is FLUSH and this code is
+        // not reached (docs/PAGING.md, Limitations).
         for (auto& e : r.fifo)
           (r.admits(e.rule_uid) ? kept : out).push_back(std::move(e));
         r.fifo.swap(kept);

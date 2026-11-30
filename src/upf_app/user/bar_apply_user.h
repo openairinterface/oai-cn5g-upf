@@ -64,6 +64,12 @@ static_assert(
 static_assert(
     offsetof(struct bar_state, notification_sent) == 12,
     "bar_state.notification_sent @12");
+// BarDdnConsumer copies each DDN ring-buffer record into this struct byte for
+// byte, so the kernel and userspace layouts must match.
+static_assert(
+    sizeof(struct bar_ddn_event) == 32, "bar_ddn_event must stay 32 bytes");
+static_assert(
+    offsetof(struct bar_ddn_event, qfi) == 28, "bar_ddn_event.qfi @28");
 
 /**
  * @class BARProgram

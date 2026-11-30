@@ -1155,12 +1155,17 @@ bool pfcp_switch::get_cp_fseid_by_up_seid(
   std::shared_ptr<pfcp::pfcp_session> session = {};
   if (not get_pfcp_session_by_up_seid(up_seid, session)) return false;
   if (not session) return false;
+  cp_fseid_out = get_cp_fseid(*session);
+  return true;
+}
 
+//------------------------------------------------------------------------------
+pfcp::fseid_t pfcp_switch::get_cp_fseid(
+    const pfcp::pfcp_session& session) const {
   // Copy out one field only; cp_fseid_mutex_ pairs with the F-SEID write in
   // handle_pfcp_session_modification_request().
   std::lock_guard<std::mutex> lock(cp_fseid_mutex_);
-  cp_fseid_out = session->cp_fseid;
-  return true;
+  return session.cp_fseid;
 }
 
 //------------------------------------------------------------------------------
@@ -1285,7 +1290,10 @@ bool pfcp_switch::send_usage_report(
   session->reported_ul_packets = ulp;
   session->reported_dl_packets = dlp;
 
-  upf_n4::enqueue_session_report_request(session->cp_fseid, h, std::nullopt);
+  // This also runs on the usage-report thread, so read the F-SEID through
+  // get_cp_fseid(), which takes the lock.
+  upf_n4::enqueue_session_report_request(
+      get_cp_fseid(*session), h, std::nullopt);
 
   Logger::pfcp_switch().debug(
       "Usage Report seid 0x%lx: ul=%lu B (%lu pkt) dl=%lu B (%lu pkt)",
@@ -2118,9 +2126,9 @@ void pfcp_switch::handle_pfcp_session_modification_request(
       Logger::pfcp_switch().warn(
           "TODO check carefully update fseid in "
           "PFCP_SESSION_MODIFICATION_REQUEST");
-      // The only write to cp_fseid after the session is published in
-      // up_seid2pfcp_sessions. get_cp_fseid_by_up_seid() reads it from the
-      // DDN poll thread, so the two are serialised.
+      // The only place cp_fseid changes once the session is visible to other
+      // threads. The DL, eBPF DDN poll and usage-report threads read it
+      // through get_cp_fseid(), which takes the same lock.
       std::lock_guard<std::mutex> lock(cp_fseid_mutex_);
       session->cp_fseid = fseid;
     }
@@ -2424,16 +2432,31 @@ void pfcp_switch::handle_pfcp_session_modification_request(
     // Set when at least one FAR of this session left buffering
     // (BUFF -> !BUFF). Acted on after the datapath has been reprogrammed.
     bool far_left_buffering = false;
+    // Set when an Update PDR moved a buffering PDR onto a FAR that does not
+    // buffer. Handled the same way as far_left_buffering.
+    bool pdr_left_buffering = false;
+    // IDs of the PDRs that were buffering before this request and got an
+    // Update PDR. Where they now point is checked only after the Update FARs
+    // below, because this request can also change those FARs.
+    std::vector<uint16_t> updated_buff_pdrs;
 
     if (cause.cause_value == CAUSE_VALUE_REQUEST_ACCEPTED) {
       for (auto it : req->pfcp_ies.update_pdrs) {
         update_pdr& pdr     = it;
         uint8_t cause_value = CAUSE_VALUE_REQUEST_ACCEPTED;
+        std::shared_ptr<pfcp::pfcp_pdr> pdr_before_update = {};
+        const bool was_buff =
+            pdr.pdr_id.first &&
+            session->get(pdr.pdr_id.second.rule_id, pdr_before_update) &&
+            pdr_before_update && pdr_before_update->far_id.first &&
+            far_buffers(*session, pdr_before_update->far_id.second.far_id);
         if (not session->update(pdr, cause_value)) {
           failed_rule_id_t failed_rule = {};
           failed_rule.rule_id_type     = FAILED_RULE_ID_TYPE_PDR;
           failed_rule.rule_id_value    = pdr.pdr_id.second.rule_id;
           resp->pfcp_ies.set(failed_rule);
+        } else if (was_buff) {
+          updated_buff_pdrs.push_back(pdr.pdr_id.second.rule_id);
         }
       }
       for (auto it : req->pfcp_ies.update_fars) {
@@ -2490,6 +2513,36 @@ void pfcp_switch::handle_pfcp_session_modification_request(
           // below.
           pfcp::rearm_notified_cp(session->pdrs, far.far_id.far_id);
         }
+      }
+      // An Update PDR can also end buffering (§5.2.4.2): it moves a buffering
+      // PDR from its BUFF FAR onto a FAR that does not buffer. Handle it like
+      // the Update FAR case above:
+      //  - If the new FAR forwards, replay the held packets (FLUSH). Otherwise
+      //    they would be dropped: they are stored under the old PDR's
+      //    rule_uid, and the update made a copy of the PDR with a new one.
+      //  - Clear the notification latch. The copy inherited it from the old
+      //    PDR, so it would still say "already reported", and the next
+      //    buffering period would send no Downlink Data Report.
+      for (const uint16_t pdr_id : updated_buff_pdrs) {
+        std::shared_ptr<pfcp::pfcp_pdr> pdr_after_update = {};
+        std::shared_ptr<pfcp::pfcp_far> far_after_update = {};
+        if (!session->get(pdr_id, pdr_after_update) || !pdr_after_update ||
+            !pdr_after_update->far_id.first ||
+            !session->get(
+                pdr_after_update->far_id.second.far_id, far_after_update) ||
+            !far_after_update || far_after_update->apply_action.buff)
+          continue;
+        Logger::pfcp_switch().info(
+            "PDR %u seid " SEID_FMT
+            ": re-pointed from a BUFF FAR to FAR %u (forw=%u drop=%u) — "
+            "re-arming the notification latch",
+            pdr_id, session->get_up_seid(),
+            pdr_after_update->far_id.second.far_id,
+            far_after_update->apply_action.forw ? 1U : 0U,
+            far_after_update->apply_action.drop ? 1U : 0U);
+        pdr_left_buffering = true;
+        if (far_after_update->apply_action.forw) dl_sig.buff_to_forw = true;
+        pdr_after_update->notified_cp.store(false);
       }
       // Both datapaths handle QERs -- see the Create QER block above.
       if (upf_cfg.enable_qos) {
@@ -2608,17 +2661,18 @@ void pfcp_switch::handle_pfcp_session_modification_request(
 
     /*
      * Re-arm the eBPF notification latch (bar_state_map) when buffering ends: a
-     * FAR left BUFF, or a buffering PDR/FAR was removed (the OAI SMF ends
-     * buffering that way). Otherwise the next buffering period could stay
-     * silent.
+     * FAR left BUFF, a buffering PDR was moved onto a FAR that does not
+     * buffer, or a buffering PDR/FAR was removed (the OAI SMF ends buffering
+     * that way).
+     * Otherwise the next buffering period could stay silent.
      *
      * This must run after call_datapath(). Earlier, a DL packet could still
      * match the old BUFF FAR and set the latch again at once.
      */
     const bool buff_rule_removed =
         dl_sig.buff_pdr_removed || dl_sig.buff_far_removed;
-    if ((far_left_buffering || buff_rule_removed) && isBpfAccelerationEnabled &&
-        upf_cfg.enable_bar && session_manager) {
+    if ((far_left_buffering || pdr_left_buffering || buff_rule_removed) &&
+        isBpfAccelerationEnabled && upf_cfg.enable_bar && session_manager) {
       session_manager->ResetBarState(session->get_up_seid());
     }
   }

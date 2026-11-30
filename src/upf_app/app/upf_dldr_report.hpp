@@ -18,6 +18,9 @@ namespace app {
 // (§8.2.36) that detected the downlink packet and, when known (qfi >= 0),
 // the Downlink Data Service Information (§8.2.27) with its QFI: for 5GC it
 // shall be included if the QFI of the DL packet is available (§7.5.8.2).
+// Callers pass the QFI that the datapath writes into the downlink GTP-U
+// header: pfcp_pdr::tx_qfi on the simple switch, bar_ddn_event.qfi on eBPF.
+// On eBPF, 0 means "no QFI" and is passed as -1.
 inline pfcp::pfcp_session_report_request make_dldr_report(
     const pfcp::pdr_id_t& pdr_id, int qfi = -1) {
   pfcp::pfcp_session_report_request h;

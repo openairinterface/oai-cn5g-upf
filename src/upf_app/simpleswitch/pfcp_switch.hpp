@@ -55,8 +55,8 @@ namespace app {
  *
  *  This covers the containers only. A pfcp_session's rules are changed on
  *  TASK_UPF_APP without a lock, so other threads must not walk them (the
- *  datapath uses find_far()). get_cp_fseid_by_up_seid() is safe from any
- *  thread.
+ *  datapath uses find_far()). get_cp_fseid() and get_cp_fseid_by_up_seid()
+ *  are safe from any thread.
  */
 class pfcp_switch {
  private:
@@ -132,12 +132,12 @@ class pfcp_switch {
 
   oai::upf::upf_map<uint64_t, pfcp::pfcp_session> up_seid2pfcp_sessions;
 
-  /// Serialises the only write to pfcp_session::cp_fseid after the session is
-  /// published (a Session Modification carrying an F-SEID IE, §8.2.37)
-  /// against the cross-thread read in get_cp_fseid_by_up_seid(). The hash map
-  /// itself needs no lock -- see the thread-safety note on this class. Held
-  /// for a single struct copy only, never across a call, so it cannot
-  /// deadlock and is not on any per-packet path.
+  /// Protects pfcp_session::cp_fseid. A Session Modification carrying an
+  /// F-SEID IE (§8.2.37) can change it while other threads read it through
+  /// get_cp_fseid(). The hash map itself needs no lock -- see the
+  /// thread-safety note on this class. The lock is held only to copy one
+  /// struct, never while calling other code, so it cannot deadlock. The DL
+  /// path takes it once per Downlink Data Report, not once per packet.
   mutable std::mutex cp_fseid_mutex_;
 
   /// GTP-U TEID → uplink PDR vector (N3 interface, §8.2.3)
@@ -469,6 +469,18 @@ class pfcp_switch {
    */
   bool get_cp_fseid_by_up_seid(
       const uint64_t up_seid, pfcp::fseid_t& cp_fseid_out) const;
+
+  //------------------------------------------------------------------------------
+  /** @brief Return a copy of the session's CP F-SEID (§8.2.37), read under
+   *  cp_fseid_mutex_.
+   *
+   *  A Session Modification can change cp_fseid at any time, so every thread
+   *  other than TASK_UPF_APP must read it through here. Unlike
+   *  get_cp_fseid_by_up_seid(), it opens no RCU read section, so the datapath
+   *  can call it while inside one. (RCU sections do not nest: closing an inner
+   *  one would also end the outer one.)
+   */
+  pfcp::fseid_t get_cp_fseid(const pfcp::pfcp_session& session) const;
 
   // ---- N4 session event handlers -------------------------------------------
 

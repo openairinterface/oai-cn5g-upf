@@ -111,6 +111,7 @@ allows a repeat:
 | --- | --- | --- |
 | A Session Modification starts buffering in a session that had no buffering FAR | not cleared here (a newly created PDR starts with a clear latch; see Limitations for the Update PDR case) | cleared before the new rules are applied |
 | An Update FAR takes a FAR out of BUFF | cleared for the PDRs that use that FAR | cleared after the new rules are applied |
+| An Update PDR re-points a buffering PDR to a FAR without BUFF | cleared for that PDR | cleared after the new rules are applied |
 | A buffering PDR or FAR is removed | a removed PDR takes its latch with it; removing only the FAR clears nothing | cleared after the new rules are applied |
 | The SMF does not answer a Downlink Data Report | cleared | cleared |
 | A Downlink Data Report could not be queued | cleared at the next once-per-second check | cleared at once |
@@ -131,7 +132,7 @@ nothing.
 
 | **Verdict** | **When** | **Effect** |
 | --- | --- | --- |
-| FLUSH | the buffering FAR is removed, or updated from BUFF to FORW | replay |
+| FLUSH | the buffering FAR is removed, or updated from BUFF to FORW, or an Update PDR re-points the buffering PDR to a FAR with FORW | replay |
 | DISCARD | the buffering PDR is removed without that, or no buffering PDR is left | held packets are freed |
 | KEEP | anything else, for example the UL rules of the Service Request | packets stay held |
 
@@ -232,15 +233,19 @@ to the simple switch as well, because it is the same binary.
 * **Short refusal windows.** Packets are refused, not held, between a Remove
   and a Create inside one request, and while new rules are being published.
   The DLDR still goes out.
-* **Update PDR on the buffering PDR.** An Update PDR on the buffering PDR
-  itself makes the held packets unmatchable, so they are dropped at the next
-  KEEP. An Update PDR that re-points it from the BUFF FAR to a FORW FAR is not
-  seen as the end of buffering: nothing is replayed, and the PDR keeps its
-  notification latch. It is re-armed only by the events in the §4 table that
-  still apply, for example when the SMF never answered the report, or when the
-  maximum hold time expires in a later buffering period that holds packets. On
-  eBPF, a request that starts buffering re-arms it only if the session has no
-  buffering FAR left. The OAI SMF sends neither.
+* **Update PDR on the buffering PDR.** If an Update PDR changes the buffering
+  PDR but leaves it on a BUFF FAR, the PDR gets a new `rule_uid`. The packets
+  already held were stored under the old one, so they are dropped at the next
+  KEEP. If instead the Update PDR moves the PDR onto a FAR that does not
+  buffer, buffering ends as it does with an Update FAR: the held packets are
+  replayed if the new FAR forwards, and the notification latch is re-armed.
+  An Update PDR that moves a PDR onto a BUFF FAR keeps the PDR's latch as it
+  was. It is
+  re-armed only by the events in the §4 table that still apply, for example
+  when the SMF never answered the report, or when the maximum hold time expires
+  in a later buffering period that holds packets. On eBPF, a request that starts
+  buffering re-arms it only if the session has no buffering FAR left. The OAI
+  SMF sends neither.
 * **Usage reporting.** A held packet that is later dropped (overflow, DISCARD,
   maximum hold time, session end) is never counted in a Usage Report.
 * **Duplicate reports.** A duplicate Downlink Data Report can appear when a

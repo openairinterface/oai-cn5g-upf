@@ -41,7 +41,7 @@
  *
  * @param seid PFCP session ID
  * @param cfg BAR configuration
- * @param pctx Packet context (for pdr_id, ue_ip)
+ * @param pctx Packet context (for pdr_id, qfi, ue_ip)
  * @param now_ns Current timestamp
  * @return true iff the record was reserved and submitted to the ring buffer;
  *         false when the ring is full. Nothing was produced then, so the
@@ -66,7 +66,10 @@ static __always_inline bool bar_submit_ddn(
   evt->pdr_id       = pctx->pdr_id;
   evt->timestamp_ns = now_ns;
   evt->ue_ip        = pctx->ue_ip;
-  evt->pad          = 0;
+  evt->qfi          = pctx->qfi;
+  evt->pad[0]       = 0;
+  evt->pad[1]       = 0;
+  evt->pad[2]       = 0;
 
   /* bpf_ringbuf_submit() returns void and cannot fail once the reservation
    * succeeded, so a successful reserve() is the whole success test. */

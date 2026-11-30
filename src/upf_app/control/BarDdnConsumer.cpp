@@ -276,8 +276,8 @@ int BarDdnConsumer::HandleEvent(const void* data, size_t size) {
 
   Logger::upf_app().info(
       "DDN event: UP-SEID " SEID_FMT " -> CP-F-SEID " SEID_FMT
-      " BAR-ID=%u PDR-ID=%u UE-IP=%s ts=%lu ns",
-      evt.seid, cp_fseid.seid, evt.bar_id, evt.pdr_id, ue_ip.c_str(),
+      " BAR-ID=%u PDR-ID=%u QFI=%u UE-IP=%s ts=%lu ns",
+      evt.seid, cp_fseid.seid, evt.bar_id, evt.pdr_id, evt.qfi, ue_ip.c_str(),
       static_cast<uint64_t>(evt.timestamp_ns));
 
   // Make a DLDR report
@@ -285,7 +285,11 @@ int BarDdnConsumer::HandleEvent(const void* data, size_t size) {
   // PDR ID is 16 bits (§8.2.36); the event carries it in a `__u32`.
   pdr_id.rule_id = static_cast<uint16_t>(evt.pdr_id);
 
-  const pfcp::pfcp_session_report_request report = make_dldr_report(pdr_id);
+  // The eBPF program sets qfi to 0 when the packet has no QFI. Pass -1 then,
+  // so that the report carries no QFI (no Downlink Data Service Information,
+  // TS 29.244 §8.2.27).
+  const pfcp::pfcp_session_report_request report =
+      make_dldr_report(pdr_id, evt.qfi != 0 ? int{evt.qfi} : -1);
 
   const session_report_enqueue_result outcome =
       dispatch_dldr_ ? dispatch_dldr_(

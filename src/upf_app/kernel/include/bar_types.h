@@ -150,7 +150,13 @@ struct bar_ddn_event {
   __u64 timestamp_ns; /**< bpf_ktime_get_ns() at DDN generation      */
   __u32 ue_ip;        /**< UE IPv4 address in host byte order
                        *   (for logging)                             */
-  __u32 pad;
+  __u8 qfi;           /**< QFI (§8.2.89) of the DL packet that
+                       *   triggered the report, copied from
+                       *   pctx->qfi. 0 when the DL PDR has no QFI;
+                       *   the report then carries no QFI.          */
+  __u8 pad[3];
 };
+/* Userspace copies this record byte for byte, so the layout must not drift:
+ * user/bar_apply_user.h checks that it is 32 bytes. */
 
 #endif /* __BAR_TYPES_H__ */
