@@ -21,22 +21,39 @@
 #define URR_TRIGGER_DROTH (1U << 7) /**< Dropped DL threshold    (§8.2.49)  */
 
 /* ==========================================================================
+ * Map key  (shared by the kernel programs and user space)
+ * ========================================================================== */
+
+/**
+ * @brief Key of urr_volume_counters_map and urr_config_map.
+ *
+ * A session may carry several URRs (§7.5.2.4), so the key is the pair
+ * {SEID, URR ID}. The XDP program takes the URR ID from the matched PDR's
+ * rules_match_pdr entry. pad must be zero: the whole key is hashed.
+ */
+struct urr_key {
+  __u64 seid;   /**< PFCP Session Endpoint Identifier */
+  __u32 urr_id; /**< URR ID (§8.2.54)                 */
+  __u32 pad;    /**< Must be 0                        */
+};
+
+/* ==========================================================================
  * Volume counters  (§8.2.44)
  * ========================================================================== */
 
 /**
- * @brief Per-session URR volume counters.
+ * @brief Per-URR volume counters.
  *
- * Stored in urr_volume_counters_map (keyed by SEID).
+ * Stored in urr_volume_counters_map (keyed by struct urr_key).
  * Updated atomically by the XDP program via __sync_fetch_and_add()
  * (compiles to BPF_ATOMIC_ADD, requires kernel ≥ 5.12).
  *
  * Zeroed by the control plane on session establishment.
  * Userspace may read at any time without resetting.
  *
- * The dropped_dl_* fields are written by xdp_qer_apply_kern.c and
- * xdp_bar_apply_kern.c when a DL packet is dropped, then read here
- * to evaluate the Dropped DL Traffic Threshold trigger (§8.2.49).
+ * The dropped_dl_* fields are meant to be written by the QER / BAR programs
+ * when a DL packet is dropped (§8.2.49). No program writes them yet, so
+ * they stay 0.
  */
 struct urr_volume {
   __u64 ul_bytes;      /**< Uplink byte count                       */
@@ -96,8 +113,11 @@ struct urr_config {
   __u32 dropped_dl_threshold_pkts;  /**< Dropped DL pkt threshold; 0=off  */
   __u32 pad2;
 
-  /* Monitoring Time (§8.2.15) — measurement start timestamp             */
-  __u64 monitoring_time_ns; /**< Set to bpf_ktime_get_ns() at start      */
+  /* Start of the measurement, CLOCK_MONOTONIC ns (the bpf_ktime_get_ns()
+   * clock). Set by user space when the URR is installed and kept across
+   * Session Modifications. Not the PFCP Monitoring Time IE (§8.2.15),
+   * which is an absolute NTP time and is not supported yet.              */
+  __u64 measurement_start_ns;
 
   /* Measurement Period (§8.2.42) — periodic reporting interval          */
   __u64 measurement_period_ns; /**< Periodic report interval (ns)        */
@@ -111,7 +131,7 @@ struct urr_config {
 /**
  * @brief Usage Report event sent to userspace via ringbuf.
  *
- * Produced by the XDP program, consumed by xdp_urr_apply_user.cpp.
+ * Produced by the XDP program. Not consumed yet.
  * Userspace reads this event and constructs a PFCP Session Report
  * Request (TS 29.244 §7.2.5) with a Usage Report IE
  * (Table 7.5.8.3-1) and sends it to the SMF.
@@ -123,7 +143,7 @@ struct urr_report_event {
   __u8 pad[3];
   struct urr_volume vol; /**< Snapshot of volume counters         */
   __u64 timestamp_ns;    /**< bpf_ktime_get_ns() at report time   */
-  __u64 start_time_ns;   /**< Measurement start time (§8.2.15)   */
+  __u64 start_time_ns;   /**< Measurement start, CLOCK_MONOTONIC ns */
 };
 
 #endif /* __URR_TYPES_H__ */

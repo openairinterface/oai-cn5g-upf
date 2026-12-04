@@ -513,26 +513,6 @@ class SessionProgramManager {
 
   // Dedicated BPF map population (runtime state initialization)
   /**
-   * @brief Populate urr_config_map and initialize urr_volume_counters_map
-   *
-   * Stores the URR configuration in the BPF urr_config_map (key: SEID)
-   * and initializes the volume counters in urr_volume_counters_map to zero
-   * (using BPF_NOEXIST to avoid overwriting active measurements).
-   *
-   * The data path (urr_apply.c) reads urr_config_map for thresholds
-   * and updates urr_volume_counters_map atomically per packet.
-   *
-   * @param xdp_program XDP program containing the BPF maps
-   * @param seid Session Endpoint Identifier (map key)
-   * @param urr_config Converted URR configuration to store
-   *
-   * @see 3GPP TS 29.244 Section 8.2.44-48 - URR IEs
-   */
-  void PopulateUrrConfigMap(
-      std::shared_ptr<UPF_XDPProgram> xdp_program, uint64_t seid,
-      const struct pfcp_urr& urr_config);
-
-  /**
    * @brief Populate bar_config_map and initialize bar_state_map
    *
    * Stores the BAR configuration in the BPF bar_config_map (key: SEID)

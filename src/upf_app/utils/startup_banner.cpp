@@ -274,10 +274,10 @@ void DisplayDataPlaneStatus() {
   if (upf::IsUrrEnabled()) {
     Logger::upf_app().startup(
         "│ urr_config_map                       │ %-36u │",
-        upf::GetMaxPduSessions());
+        upf::GetMaxPduSessions() * upf::GetMaxPdrsPerSession());
     Logger::upf_app().startup(
         "│ urr_volume_counters_map              │ %-36u │",
-        upf::GetMaxPduSessions());
+        upf::GetMaxPduSessions() * upf::GetMaxPdrsPerSession());
     Logger::upf_app().startup(
         "│ urr_report_ringbuf_map               │ %-36s │", "256 KB (ringbuf)");
   }

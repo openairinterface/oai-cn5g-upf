@@ -100,11 +100,7 @@ static __always_inline void urr_submit_report(
   evt->pad[1]        = 0;
   evt->pad[2]        = 0;
   evt->timestamp_ns  = now_ns;
-  evt->start_time_ns = cfg->monitoring_time_ns;
-  /*  Not an atomic read of the whole struct,
-   * but individual fields are atomically updated — slight inconsistency
-   * between fields is acceptable for reporting purposes.
-   */
+  evt->start_time_ns = cfg->measurement_start_ns;
   /*
    * Snapshot current counters. Not an atomic read of the whole struct,
    * but individual fields are atomically updated — slight inconsistency
@@ -209,8 +205,8 @@ static __always_inline bool urr_check_thresholds(
   /*  Time Threshold (§8.2.48) — informational report               */
   /* -------------------------------------------------------------- */
   if (cfg->reporting_triggers & URR_TRIGGER_TIMTH) {
-    if (cfg->time_threshold_ns > 0 && cfg->monitoring_time_ns > 0) {
-      __u64 elapsed = now_ns - cfg->monitoring_time_ns;
+    if (cfg->time_threshold_ns > 0 && cfg->measurement_start_ns > 0) {
+      __u64 elapsed = now_ns - cfg->measurement_start_ns;
 
       if (elapsed >= cfg->time_threshold_ns) {
         bpf_debug(
@@ -247,8 +243,8 @@ static __always_inline bool urr_check_thresholds(
   /*  Time Quota (§8.2.47) — V17.10.0 addition: enforce DROP        */
   /* -------------------------------------------------------------- */
   if (cfg->reporting_triggers & URR_TRIGGER_TIMQU) {
-    if (cfg->time_quota_ns > 0 && cfg->monitoring_time_ns > 0) {
-      __u64 elapsed = now_ns - cfg->monitoring_time_ns;
+    if (cfg->time_quota_ns > 0 && cfg->measurement_start_ns > 0) {
+      __u64 elapsed = now_ns - cfg->measurement_start_ns;
 
       if (elapsed >= cfg->time_quota_ns) {
         bpf_debug(
@@ -312,24 +308,47 @@ int urr_apply(struct xdp_md* ctx) {
   __u32 flags = pctx->rules_enabled;
 
   /* ---------------------------------------------------------------- */
-  /*  Step 1: Lookup volume counters for this session (§8.2.45)      */
+  /*  Step 1: URR linked to the matched PDR (§8.2.54)                */
   /* ---------------------------------------------------------------- */
-  struct urr_volume* vol = bpf_map_lookup_elem(&urr_volume_counters_map, &seid);
+  struct pdrs_per_session pdr_key;
+  __builtin_memset(&pdr_key, 0, sizeof(pdr_key));
+  pdr_key.pdr_id = pctx->pdr_id;
+  pdr_key.seid   = seid;
+
+  struct rules_match_pdr* rules =
+      bpf_map_lookup_elem(&rules_match_pdr_map, &pdr_key);
+
+  if (!rules || rules->urr.urr_id == 0) {
+    /* Another PDR of the session carries the URR: nothing to count. */
+    bpf_debug(
+        "URR: PDR %u of SEID = %llu has no URR - skipping", pctx->pdr_id, seid);
+    goto dispatch_next;
+  }
+
+  struct urr_key key;
+  __builtin_memset(&key, 0, sizeof(key));
+  key.seid   = seid;
+  key.urr_id = rules->urr.urr_id;
+
+  /* ---------------------------------------------------------------- */
+  /*  Step 2: Lookup volume counters for this URR (§8.2.45)          */
+  /* ---------------------------------------------------------------- */
+  struct urr_volume* vol = bpf_map_lookup_elem(&urr_volume_counters_map, &key);
 
   if (!vol) {
     /*
      * No volume counter entry means control plane didn't create one
-     * for this session. Skip measurement, continue forwarding.
+     * for this URR. Skip measurement, continue forwarding.
      */
     bpf_debug(
-        "URR: No volume counters for SEID = %llu - "
+        "URR: No volume counters for SEID = %llu URR-ID = %u - "
         "skipping measurement",
-        seid);
+        seid, key.urr_id);
     goto dispatch_next;
   }
 
   /* ---------------------------------------------------------------- */
-  /*  Step 2: Volume Measurement — update counters (§8.2.45)         */
+  /*  Step 3: Volume Measurement — update counters (§8.2.45)         */
   /* ---------------------------------------------------------------- */
   __u32 pkt_len  = (__u32) (ctx->data_end - ctx->data);
   bool is_uplink = IS_UPLINK(pctx->session_type);
@@ -341,9 +360,9 @@ int urr_apply(struct xdp_md* ctx) {
       "URR: total=%llu bytes %llu pkts", vol->total_bytes, vol->total_packets);
 
   /* ---------------------------------------------------------------- */
-  /*  Step 3: Lookup URR configuration (thresholds, quotas)          */
+  /*  Step 4: Lookup URR configuration (thresholds, quotas)          */
   /* ---------------------------------------------------------------- */
-  struct urr_config* cfg = bpf_map_lookup_elem(&urr_config_map, &seid);
+  struct urr_config* cfg = bpf_map_lookup_elem(&urr_config_map, &key);
 
   if (!cfg) {
     /*
@@ -363,7 +382,7 @@ int urr_apply(struct xdp_md* ctx) {
       cfg->reporting_triggers);
 
   /* ---------------------------------------------------------------- */
-  /*  Step 4: Check thresholds and enforce quotas (§8.2.46-48)       */
+  /*  Step 5: Check thresholds and enforce quotas (§8.2.46-48)       */
   /* ---------------------------------------------------------------- */
   __u64 now_ns = bpf_ktime_get_ns();
 

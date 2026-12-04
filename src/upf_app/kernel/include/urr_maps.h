@@ -15,11 +15,11 @@
  * ========================================================================== */
 
 /**
- * @brief Per-session URR volume and packet counters.
+ * @brief Per-URR volume and packet counters.
  *
- * Key:   __u64              SEID
+ * Key:   struct urr_key     {SEID, URR ID}
  * Value: struct urr_volume  {ul/dl bytes, packets, dropped_dl_*}
- * Size:  MAX_PDU_SESSIONS
+ * Size:  MAX_PDU_SESSIONS x MAX_PDRS_PER_PDU_SESSION (a PDR links one URR)
  *
  * Non-PERCPU HASH (not PERCPU_ARRAY) — we need cross-CPU totals for
  * threshold comparisons.  Updated atomically via __sync_fetch_and_add()
@@ -30,8 +30,8 @@
  */
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(max_entries, 1); /* Runtime: MAX_PDU_SESSIONS */
-  __type(key, __u64);
+  __uint(max_entries, 1); /* Runtime: sessions x PDRs per session */
+  __type(key, struct urr_key);
   __type(value, struct urr_volume);
 } urr_volume_counters_map SEC(".maps");
 
@@ -40,19 +40,19 @@ struct {
  * ========================================================================== */
 
 /**
- * @brief Per-session URR threshold and quota configuration.
+ * @brief Per-URR threshold and quota configuration.
  *
- * Key:   __u64              SEID
+ * Key:   struct urr_key     {SEID, URR ID}
  * Value: struct urr_config  {urr_id, triggers, thresholds, quotas, timing}
- * Size:  MAX_PDU_SESSIONS
+ * Size:  MAX_PDU_SESSIONS x MAX_PDRS_PER_PDU_SESSION (a PDR links one URR)
  *
- * Written by SessionProgramManager on session establishment (§7.2.2)
- * and updated on session modification (§7.2.4) when URR IEs are present.
+ * Written by URRProgram::Setup() on session establishment (§7.2.2) and
+ * modification (§7.2.4).
  */
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(max_entries, 1); /* Runtime: MAX_PDU_SESSIONS */
-  __type(key, __u64);
+  __uint(max_entries, 1); /* Runtime: sessions x PDRs per session */
+  __type(key, struct urr_key);
   __type(value, struct urr_config);
 } urr_config_map SEC(".maps");
 
@@ -68,8 +68,7 @@ struct {
  *
  * Producer: xdp_urr_apply_kern.c  — submits struct urr_report_event
  *           when a Reporting Trigger fires.
- * Consumer: xdp_urr_apply_user.cpp — polls and constructs PFCP
- *           Session Report Requests (§7.2.5) for the SMF.
+ * Consumer: none yet.
  *
  * If the ring is full, bpf_ringbuf_reserve() returns NULL and the
  * report is silently dropped.  Size the ring relative to the maximum

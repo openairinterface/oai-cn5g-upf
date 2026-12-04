@@ -4,7 +4,11 @@
 
 #include "urr_apply_user.h"
 #include <bpf/libbpf.h>
+#include <algorithm>
 #include <cerrno>
+#include <climits>
+#include <cstdint>
+#include <ctime>
 #include <stdexcept>
 #include <wrappers/BPFMap.hpp>
 #include <wrappers/BPFMaps.h>
@@ -24,12 +28,15 @@ void URRProgram::ConfigureMaps(struct xdp_urr_apply_kern_c* skel) {
   bool ok = true;
 
   /* urr_maps.h -- runtime-sized maps */
+  /* One entry per {SEID, URR ID}. A PDR links at most one URR, so a session
+   * uses at most as many URRs as it has PDRs. */
+  const uint32_t max_urrs =
+      upf::GetMaxPduSessions() * upf::GetMaxPdrsPerSession();
   ok &= ConfigureMapMaxEntries(
-      skel->maps.urr_volume_counters_map, "urr_volume_counters_map",
-      upf::GetMaxPduSessions());
+      skel->maps.urr_volume_counters_map, "urr_volume_counters_map", max_urrs);
 
   ok &= ConfigureMapMaxEntries(
-      skel->maps.urr_config_map, "urr_config_map", upf::GetMaxPduSessions());
+      skel->maps.urr_config_map, "urr_config_map", max_urrs);
 
   /* urr_report_ringbuf_map: fixed size (256 KB) -- no runtime configuration. */
 
@@ -140,152 +147,155 @@ size_t URRProgram::GetMapCount() const {
 }
 
 //------------------------------------------------------------------------------
-void URRProgram::ConvertUrr(
-    const pfcp::pfcp_urr& urr, struct pfcp_urr& bpf_urr) {
-  bpf_urr        = {};
-  bpf_urr.urr_id = urr.urr_id.second.urr_id;
+struct urr_config URRProgram::ToUrrConfig(const pfcp::pfcp_urr& urr) {
+  constexpr uint64_t kNsPerSec = 1000000000ULL;
+  struct urr_config cfg{};
+  cfg.urr_id = urr.urr_id.second.urr_id;
+
   if (urr.reporting_triggers.first) {
-    bpf_urr.reporting_triggers.volth =
-        urr.reporting_triggers.second.volth ? 1 : 0;
-    bpf_urr.reporting_triggers.volqu =
-        urr.reporting_triggers.second.volqu ? 1 : 0;
-    bpf_urr.reporting_triggers.timth =
-        urr.reporting_triggers.second.timth ? 1 : 0;
-    bpf_urr.reporting_triggers.timqu =
-        urr.reporting_triggers.second.timqu ? 1 : 0;
-    bpf_urr.reporting_triggers.perio =
-        urr.reporting_triggers.second.perio ? 1 : 0;
-    bpf_urr.reporting_triggers.start =
-        urr.reporting_triggers.second.start ? 1 : 0;
-    bpf_urr.reporting_triggers.stop =
-        urr.reporting_triggers.second.stop ? 1 : 0;
-    bpf_urr.reporting_triggers.droth =
-        urr.reporting_triggers.second.droth ? 1 : 0;
+    const auto& t = urr.reporting_triggers.second;
+    if (t.volth) cfg.reporting_triggers |= URR_TRIGGER_VOLTH;
+    if (t.volqu) cfg.reporting_triggers |= URR_TRIGGER_VOLQU;
+    if (t.timth) cfg.reporting_triggers |= URR_TRIGGER_TIMTH;
+    if (t.timqu) cfg.reporting_triggers |= URR_TRIGGER_TIMQU;
+    if (t.perio) cfg.reporting_triggers |= URR_TRIGGER_PERIO;
+    if (t.start) cfg.reporting_triggers |= URR_TRIGGER_START;
+    if (t.stop) cfg.reporting_triggers |= URR_TRIGGER_STOPT;
+    if (t.droth) cfg.reporting_triggers |= URR_TRIGGER_DROTH;
   }
+  // Volume Threshold / Quota (§8.2.13, §8.2.50): a value only counts when
+  // its TOVOL / ULVOL / DLVOL flag is set.
   if (urr.volume_threshold.first) {
-    bpf_urr.volume_threshold.total_volume =
-        urr.volume_threshold.second.total_volume;
-    bpf_urr.volume_threshold.uplink_volume =
-        urr.volume_threshold.second.uplink_volume;
-    bpf_urr.volume_threshold.downlink_volume =
-        urr.volume_threshold.second.downlink_volume;
+    const auto& v = urr.volume_threshold.second;
+    if (v.tovol) cfg.volume_threshold_total = v.total_volume;
+    if (v.ulvol) cfg.volume_threshold_ul = v.uplink_volume;
+    if (v.dlvol) cfg.volume_threshold_dl = v.downlink_volume;
   }
   if (urr.volume_quota.first) {
-    bpf_urr.volume_quota.total_volume  = urr.volume_quota.second.total_volume;
-    bpf_urr.volume_quota.uplink_volume = urr.volume_quota.second.uplink_volume;
-    bpf_urr.volume_quota.downlink_volume =
-        urr.volume_quota.second.downlink_volume;
+    const auto& v = urr.volume_quota.second;
+    if (v.tovol) cfg.volume_quota_total = v.total_volume;
+    if (v.ulvol) cfg.volume_quota_ul = v.uplink_volume;
+    if (v.dlvol) cfg.volume_quota_dl = v.downlink_volume;
   }
-  if (urr.measurement_period.first)
-    bpf_urr.measurement_period.measurement_period =
-        static_cast<uint64_t>(
-            urr.measurement_period.second.measurement_period) *
-        1000000000ULL;
   if (urr.time_threshold.first)
-    bpf_urr.time_threshold.time_threshold =
-        static_cast<uint64_t>(urr.time_threshold.second.time_threshold) *
-        1000000000ULL;
-  if (urr.monitoring_time.first)
-    bpf_urr.monitoring_time.monitoring_time =
-        static_cast<uint64_t>(urr.monitoring_time.second.monitoring_time) *
-        1000000000ULL;
+    cfg.time_threshold_ns =
+        urr.time_threshold.second.time_threshold * kNsPerSec;
+  if (urr.time_quota.first)
+    cfg.time_quota_ns = urr.time_quota.second.time_quota * kNsPerSec;
+  if (urr.measurement_period.first)
+    cfg.measurement_period_ns =
+        urr.measurement_period.second.measurement_period * kNsPerSec;
   if (urr.dropped_dl_traffic_threshold.first) {
-    const auto& ddth = urr.dropped_dl_traffic_threshold.second;
-    bpf_urr.dropped_dl_traffic_threshold.flags = 0;
-    if (ddth.dlpa) {
-      bpf_urr.dropped_dl_traffic_threshold.flags |= DDTH_FLAG_DLPA;
-      bpf_urr.dropped_dl_traffic_threshold.downlink_packets =
-          ddth.downlink_packets;
-    }
-    if (ddth.dlby) {
-      bpf_urr.dropped_dl_traffic_threshold.flags |= DDTH_FLAG_DLBY;
-      bpf_urr.dropped_dl_traffic_threshold.number_of_bytes_of_downlink_data =
-          ddth.number_of_bytes_of_downlink_data;
-    }
+    const auto& d = urr.dropped_dl_traffic_threshold.second;
+    if (d.dlby)
+      cfg.dropped_dl_threshold_bytes = d.number_of_bytes_of_downlink_data;
+    if (d.dlpa)
+      cfg.dropped_dl_threshold_pkts = static_cast<uint32_t>(
+          std::min<uint64_t>(d.downlink_packets, UINT32_MAX));
   }
+  return cfg;
 }
 
 //------------------------------------------------------------------------------
-urr_map_key URRProgram::MakeKey(uint64_t seid, uint32_t urr_id) {
-  urr_map_key k;
+struct urr_key URRProgram::MakeKey(uint64_t seid, uint32_t urr_id) {
+  struct urr_key k{};
   k.seid   = seid;
   k.urr_id = urr_id;
-  k._pad   = 0;
   return k;
 }
 
 //------------------------------------------------------------------------------
-void URRProgram::PopulateUrrConfigMap(
-    uint64_t seid, const std::shared_ptr<pfcp::pfcp_urr>& ie, uint64_t flags) {
-  if (!ie || !urr_config_map_) return;
-  struct pfcp_urr bpf_urr;
-  ConvertUrr(*ie, bpf_urr);
-  urr_map_key key = MakeKey(seid, bpf_urr.urr_id);
-  int ret         = urr_config_map_->Update(key, bpf_urr, flags);
-  if (ret != 0) {
-    Logger::upf_app().error(
-        "URRProgram: config map update failed SEID=%" PRIu64
-        " URR_ID=%u ret=%d",
-        seid, bpf_urr.urr_id, ret);
+void URRProgram::InstallUrr(uint64_t seid, const pfcp::pfcp_urr& urr) {
+  if (!urr_config_map_ || !urr_volume_counters_map_) return;
+
+  struct urr_config cfg = ToUrrConfig(urr);
+  struct urr_key key    = MakeKey(seid, cfg.urr_id);
+
+  // Keep the measurement running across Session Modifications; a new URR
+  // starts measuring now (bpf_ktime_get_ns() uses CLOCK_MONOTONIC).
+  struct urr_config old{};
+  if (urr_config_map_->Lookup(key, &old) == 0) {
+    cfg.measurement_start_ns = old.measurement_start_ns;
+    cfg.last_report_ns       = old.last_report_ns;
   } else {
-    __u16 t;
-    __builtin_memcpy(&t, &bpf_urr.reporting_triggers, sizeof(t));
-    Logger::upf_app().debug(
-        "URRProgram: config map updated SEID=%" PRIu64
-        " URR_ID=%u triggers=0x%04x",
-        seid, bpf_urr.urr_id, static_cast<unsigned>(t));
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    cfg.measurement_start_ns =
+        static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+    cfg.last_report_ns = cfg.measurement_start_ns;
   }
+
+  // BPFMap::Update() throws on failure.
+  try {
+    urr_config_map_->Update(key, cfg, BPF_ANY);
+    // Zeroed counters for a new URR; an existing entry keeps its counts.
+    struct urr_volume vol{};
+    if (urr_volume_counters_map_->Lookup(key, &vol) != 0)
+      urr_volume_counters_map_->Update(key, vol, BPF_NOEXIST);
+  } catch (const std::exception& e) {
+    Logger::upf_app().error(
+        "URRProgram: cannot install SEID=%" PRIu64 " URR_ID=%u: %s", seid,
+        cfg.urr_id, e.what());
+    return;
+  }
+
+  Logger::upf_app().debug(
+      "URRProgram: URR installed SEID=%" PRIu64 " URR_ID=%u triggers=0x%02x",
+      seid, cfg.urr_id, static_cast<unsigned>(cfg.reporting_triggers));
 }
 
 //------------------------------------------------------------------------------
-void URRProgram::InitUrrVolumeMap(uint64_t seid, uint32_t urr_id) {
-  urr_map_key key = MakeKey(seid, urr_id);
-  urr_volume_t zero{};
-  if (!urr_volume_counters_map_) return;
-  int ret = urr_volume_counters_map_->Update(key, zero, BPF_NOEXIST);
-  if (ret != 0 && ret != -EEXIST)
-    Logger::upf_app().warn(
-        "URRProgram: volume map init failed SEID=%" PRIu64 " URR_ID=%u ret=%d",
-        seid, urr_id, ret);
+void URRProgram::RemoveUrr(uint64_t seid, uint32_t urr_id) {
+  struct urr_key key = MakeKey(seid, urr_id);
+  try {  // BPFMap::Remove() throws on errors other than ENOENT.
+    if (urr_config_map_) urr_config_map_->Remove(key);
+    if (urr_volume_counters_map_) urr_volume_counters_map_->Remove(key);
+  } catch (const std::exception& e) {
+    Logger::upf_app().error(
+        "URRProgram: cannot remove SEID=%" PRIu64 " URR_ID=%u: %s", seid,
+        urr_id, e.what());
+  }
+  Logger::upf_app().debug(
+      "URRProgram: URR removed SEID=%" PRIu64 " URR_ID=%u", seid, urr_id);
 }
 
 //------------------------------------------------------------------------------
 void URRProgram::Setup(
     uint64_t seid, const std::vector<std::shared_ptr<pfcp::pfcp_urr>>& urrs) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  std::set<uint32_t> wanted;
   for (const auto& urr : urrs) {
-    if (!urr) continue;
-    PopulateUrrConfigMap(seid, urr, BPF_ANY);
-    InitUrrVolumeMap(seid, urr->urr_id.second.urr_id);
+    if (!urr || !urr->urr_id.first) continue;
+    InstallUrr(seid, *urr);
+    wanted.insert(urr->urr_id.second.urr_id);
   }
-}
 
-//------------------------------------------------------------------------------
-void URRProgram::Update(
-    uint64_t seid, const std::shared_ptr<pfcp::pfcp_urr>& urr) {
-  if (!urr) return;
-  PopulateUrrConfigMap(seid, urr, BPF_EXIST);
-}
-
-//------------------------------------------------------------------------------
-void URRProgram::Remove(uint64_t seid, uint32_t urr_id) {
-  urr_map_key key = MakeKey(seid, urr_id);
-  if (urr_config_map_) urr_config_map_->Remove(key);
-  if (urr_volume_counters_map_) urr_volume_counters_map_->Remove(key);
-}
-
-//------------------------------------------------------------------------------
-void URRProgram::TearDown(
-    uint64_t seid, const std::vector<std::shared_ptr<pfcp::pfcp_urr>>& urrs) {
-  for (const auto& urr : urrs) {
-    if (!urr) continue;
-    Remove(seid, urr->urr_id.second.urr_id);
+  auto it = installed_urrs_.find(seid);
+  if (it != installed_urrs_.end()) {
+    for (uint32_t urr_id : it->second)
+      if (!wanted.count(urr_id)) RemoveUrr(seid, urr_id);
   }
+
+  if (wanted.empty())
+    installed_urrs_.erase(seid);
+  else
+    installed_urrs_[seid] = std::move(wanted);
+}
+
+//------------------------------------------------------------------------------
+void URRProgram::RemoveSession(uint64_t seid) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = installed_urrs_.find(seid);
+  if (it == installed_urrs_.end()) return;
+  for (uint32_t urr_id : it->second) RemoveUrr(seid, urr_id);
+  installed_urrs_.erase(it);
 }
 
 //------------------------------------------------------------------------------
 bool URRProgram::ReadVolumeCounters(
-    uint64_t seid, uint32_t urr_id, urr_volume_t& out) const {
-  urr_map_key key = MakeKey(seid, urr_id);
+    uint64_t seid, uint32_t urr_id, struct urr_volume& out) const {
+  struct urr_key key = MakeKey(seid, urr_id);
   if (!urr_volume_counters_map_) return false;
   return urr_volume_counters_map_->Lookup(key, &out) == 0;
 }
