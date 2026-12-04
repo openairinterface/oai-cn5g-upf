@@ -864,7 +864,7 @@ std::shared_ptr<BPFMap> UPF_XDPProgram::GetMapByName(const std::string& n) {
   if (n == "sdf_filters_map") return pdr_ ? pdr_->GetSdfFilterMap() : nullptr;
 
   /* URR maps */
-  if (n == "urr_config_map") return urr_ ? urr_->GetUrrConfigMap() : nullptr;
+  if (n == "urr_limit_map") return urr_ ? urr_->GetUrrLimitMap() : nullptr;
   if (n == "urr_volume_counters_map")
     return urr_ ? urr_->GetUrrVolumeMap() : nullptr;
 

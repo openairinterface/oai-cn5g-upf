@@ -346,6 +346,7 @@ target_link_libraries (upf
   eth_broadcast_tc
   UPF_XDP
   UPF_TC
+  upf_usage
   dl fmt spdlog -Wl,--end-group
   pthread m rt config++
   boost_system curl yaml-cpp cpr::cpr

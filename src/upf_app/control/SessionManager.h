@@ -12,6 +12,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "model/UsageReport.h"
+
+namespace upf::usage {
+class UsageReportingService;
+}
+
 // Forward declarations
 namespace pfcp {
 class pfcp_session;
@@ -60,6 +66,10 @@ struct SessionOperationResult {
   bool has_failed_rule     = false;
   uint8_t failed_rule_type = 0;  ///< pfcp::FAILED_RULE_ID_TYPE_*
   uint32_t failed_rule_id  = 0;
+
+  /// Usage Reports the PFCP response must carry (TS 29.244 §7.5.5 / §7.5.7):
+  /// removed URRs on modification, every URR on deletion (trigger TERMR).
+  std::vector<upf::model::UsageReport> usage_reports;
 
   SessionOperationResult() : success(false), message(""), seid(0) {}
 
@@ -158,6 +168,15 @@ class SessionManager {
    * @return Vector of all active session pointers
    */
   std::vector<std::shared_ptr<pfcp::pfcp_session>> GetAllSessions() const;
+
+  /**
+   * @brief Attach the usage reporting service (URR enabled only).
+   *
+   * The service is told about every session's URRs on establishment,
+   * modification and deletion; it reports to the SMF on its own.
+   */
+  void SetUsageReporting(
+      std::shared_ptr<upf::usage::UsageReportingService> usage);
 
   // ==========================================================================
   // N4 Message Handlers
@@ -789,6 +808,9 @@ class SessionManager {
 
   /// Session program manager for BPF program lifecycle
   std::shared_ptr<SessionProgramManager> session_program_manager_;
+
+  /// TS 29.244 usage reporting (null when URR is disabled)
+  std::shared_ptr<upf::usage::UsageReportingService> usage_;
 
   /// XDP program interface
   // std::shared_ptr<UPF_XDPProgram> xdp_program_;

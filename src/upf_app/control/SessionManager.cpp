@@ -3,6 +3,8 @@
  */
 
 #include "SessionManager.h"
+#include "control/usage/UrrConversion.h"
+#include "control/usage/UsageReportingService.h"
 #include "SessionProgramManager.h"
 #include "rule_apply_error.h"
 #include <upf_xdp_user.h>
@@ -51,6 +53,30 @@ SessionManager::~SessionManager() {
   seid_to_session_.clear();
   Logger::upf_app().debug("Session Manager destroyed");
 }
+
+//------------------------------------------------------------------------------
+namespace {
+std::vector<upf::model::Urr> ModelUrrs(
+    const std::shared_ptr<pfcp::pfcp_session>& session) {
+  std::vector<upf::model::Urr> out;
+  for (const auto& urr : session->urrs)
+    if (urr && urr->urr_id.first) out.push_back(upf::usage::ToModelUrr(*urr));
+  return out;
+}
+
+/// URRs whose Create / Update URR carried a Volume or Time Quota: their
+/// quota count restarts (UsageReportingService::ApplyUrrs()).
+std::vector<uint32_t> UrrsWithNewQuota(
+    const itti_n4_session_modification_request* mod_req) {
+  std::vector<uint32_t> ids;
+  for (const auto& u : mod_req->pfcp_ies.update_urrs) {
+    pfcp::urr_id_t id;
+    if (u.get(id) && (u.volume_quota.first || u.time_quota.first))
+      ids.push_back(id.urr_id);
+  }
+  return ids;
+}
+}  // namespace
 
 //------------------------------------------------------------------------------
 // Session Lifecycle Management
@@ -153,6 +179,9 @@ SessionOperationResult SessionManager::CreateSession(
 
     // Create BPF pipeline
     session_program_manager_->CreatePipeline(session);
+
+    // Start measuring once the URR map entries exist.
+    if (usage_) usage_->ApplyUrrs(seid, ModelUrrs(session));
 
     Logger::upf_app().info(
         "[N4] Create Session: seid 0x%lx - eBPF data-path pipeline created "
@@ -341,6 +370,10 @@ SessionOperationResult SessionManager::DeleteSession(uint64_t seid) {
         "[eBPF] Remove Pipeline - Cleaning up pipeline for session " SEID_FMT,
         seid);
 
+    // Final usage reports (TERMR) before the counters go away.
+    std::vector<upf::model::UsageReport> usage_reports;
+    if (usage_) usage_reports = usage_->RemoveSession(seid);
+
     session_program_manager_->RemovePipeline(seid);
 
     Logger::upf_app().info(
@@ -365,7 +398,9 @@ SessionOperationResult SessionManager::DeleteSession(uint64_t seid) {
         " - Session removed from registry",
         seid);
 
-    return SessionOperationResult(true, "Session deleted", seid);
+    SessionOperationResult result(true, "Session deleted", seid);
+    result.usage_reports = std::move(usage_reports);
+    return result;
 
   } catch (const std::exception& e) {
     Logger::upf_app().error(
@@ -382,6 +417,12 @@ std::shared_ptr<pfcp::pfcp_session> SessionManager::GetSession(
   std::lock_guard<std::mutex> lock(sessions_mutex_);
   auto it = seid_to_session_.find(seid);
   return (it != seid_to_session_.end()) ? it->second : nullptr;
+}
+
+//------------------------------------------------------------------------------
+void SessionManager::SetUsageReporting(
+    std::shared_ptr<upf::usage::UsageReportingService> usage) {
+  usage_ = std::move(usage);
 }
 
 //------------------------------------------------------------------------------
@@ -534,7 +575,15 @@ SessionOperationResult SessionManager::ModifySession(
         "[N4] Session Modification: seid 0x%lx - Applying pipeline updates",
         seid);
 
-    auto result = UpdateSession(session);
+    // Usage reporting first: removed URRs are reported while the datapath
+    // still has their counters (UpdateSession removes them).
+    std::vector<upf::model::UsageReport> usage_reports;
+    if (usage_)
+      usage_reports = usage_->ApplyUrrs(
+          seid, ModelUrrs(session), UrrsWithNewQuota(mod_req));
+
+    auto result          = UpdateSession(session);
+    result.usage_reports = std::move(usage_reports);
 
     if (result.success) {
       Logger::upf_app().info(
@@ -1751,7 +1800,7 @@ bool SessionManager::UpdateUrr(
       return false;
     }
 
-    // ModifyPipeline rewrites urr_config_map and keeps the URR's
+    // ModifyPipeline keeps the URR's urr_limit_map and
     // urr_volume_counters_map counters (URRProgram::Setup)
     session_program_manager_->ModifyPipeline(session);
 

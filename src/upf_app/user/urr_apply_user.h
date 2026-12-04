@@ -18,7 +18,7 @@
 #include <wrappers/BPFMaps.h>
 #include "BPFProgram.h"
 #include "upf_network_config.h"
-#include <urr_types.h> /* struct urr_key/urr_volume/urr_config */
+#include <urr_types.h> /* struct urr_key / urr_volume / urr_limit */
 #include <pfcp_session.hpp>
 
 class BPFMaps;
@@ -93,9 +93,10 @@ class URRProgram : public BPFProgram {
 
   /** @name Direct map accessors (urr_maps.h) */
   ///@{
-  std::shared_ptr<BPFMap> GetUrrConfigMap() const;
   std::shared_ptr<BPFMap> GetUrrVolumeMap() const;
-  std::shared_ptr<BPFMap> GetUrrReportRingbuf() const;
+  std::shared_ptr<BPFMap> GetUrrLimitMap() const;
+  /** @brief Raw ring buffer map, for ring_buffer__new(). */
+  struct bpf_map* GetUrrEventRingbuf() const;
   ///@}
 
   /** @brief Returns the number of maps in this skeleton. */
@@ -110,11 +111,11 @@ class URRProgram : public BPFProgram {
    *
    * Called on Session Establishment and on every Session Modification
    * with the full URR list (an empty list removes them all):
-   *  - a new URR gets a config entry and zeroed volume counters, and its
-   *    measurement starts now;
-   *  - an existing URR gets its new thresholds / quotas, and keeps its
-   *    counters and measurement start;
+   *  - a new URR gets zeroed counters and an unarmed, unblocked limit;
+   *  - an existing URR keeps its counters and the limit user space armed;
    *  - a URR no longer in the list is removed from both maps.
+   *
+   * Watermarks and blocking are set by EbpfUsageDatapath::SetUsageLimit().
    *
    * @param seid  PFCP session identifier (UP SEID).
    * @param urrs  All URRs of the session.
@@ -128,21 +129,6 @@ class URRProgram : public BPFProgram {
    * Does NOT send usage reports: the caller collects the final usage first.
    */
   void RemoveSession(uint64_t seid);
-
-  /**
-   * @brief Read the cumulative volume counters of a URR.
-   * @return true if the entry exists.
-   */
-  bool ReadVolumeCounters(
-      uint64_t seid, uint32_t urr_id, struct urr_volume& volume) const;
-
-  /**
-   * @brief Translate a PFCP URR into the urr_config map value.
-   *
-   * Times are converted from seconds to nanoseconds. measurement_start_ns
-   * and last_report_ns are left at 0: Setup() owns them.
-   */
-  static struct urr_config ToUrrConfig(const pfcp::pfcp_urr& urr);
 
  private:
   /**
@@ -163,8 +149,8 @@ class URRProgram : public BPFProgram {
   /** @brief Build a urr_key from SEID and URR ID (pad zeroed). */
   static struct urr_key MakeKey(uint64_t seid, uint32_t urr_id);
 
-  /** @brief Install or update one URR (see Setup()). */
-  void InstallUrr(uint64_t seid, const pfcp::pfcp_urr& urr);
+  /** @brief Create the counter / limit entries of a URR if missing. */
+  void InstallUrr(uint64_t seid, uint32_t urr_id);
 
   /** @brief Remove one URR from both maps. */
   void RemoveUrr(uint64_t seid, uint32_t urr_id);
@@ -180,8 +166,8 @@ class URRProgram : public BPFProgram {
   //----------------------------------------------------------------------------
   std::shared_ptr<BPFMaps> maps_;
   std::shared_ptr<BPFMap> urr_volume_counters_map_;
-  std::shared_ptr<BPFMap> urr_config_map_;
-  std::shared_ptr<BPFMap> urr_report_ringbuf_map_;
+  std::shared_ptr<BPFMap> urr_limit_map_;
+  struct bpf_map* urr_event_ringbuf_map_ = nullptr;
 
   /** URR IDs installed in the maps, per SEID. The maps are keyed by
    *  {SEID, URR ID}, so this is how a session's entries are found again. */
