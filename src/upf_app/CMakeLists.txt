@@ -58,6 +58,20 @@ include_directories(${SRC_TOP_DIR}/upf_app/kernel/tc)      # qer_maps.h
 set(CMAKE_C_FLAGS "-Wno-gnu-variable-sized-type-not-at-end")
 
 # ==========================================================================
+# Flavour-neutral libraries (docs/ARCHITECTURE.md §3-4)
+#
+# upf_model        plain data types (model/)       — depends on platform only
+#
+# It may not include a flavour (simpleswitch/, user/, kernel/, dpdk) or
+# control header. Header-only for now.
+# ==========================================================================
+add_library(upf_model INTERFACE)
+target_include_directories(upf_model INTERFACE
+  $<BUILD_INTERFACE:${SRC_TOP_DIR}/upf_app>
+  $<BUILD_INTERFACE:${SRC_TOP_DIR}/${MOUNTED_COMMON}/3gpp>
+)
+
+# ==========================================================================
 # Common source files shared by both UPF_XDP and UPF_TC libraries
 #
 # Split into logical groups for readability.  Any file added to one library
