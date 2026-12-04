@@ -32,6 +32,17 @@ class N4UsageReportSender final : public IUsageReportSink {
   void SendUsageReport(
       uint64_t seid, const model::UsageReport& report) override;
 
+  /**
+   * @brief Send one report to the SMF owning @p cp_fseid.
+   *
+   * Also used for the reports that do not fit in a Modification / Deletion
+   * Response (UsageReportResponses.h).
+   */
+  static void Send(
+      const pfcp::fseid_t& cp_fseid, const model::UsageReport& report,
+      const std::optional<pfcp::query_urr_reference_t>& query_ref =
+          std::nullopt);
+
  private:
   CpFseidLookup lookup_;
 };
