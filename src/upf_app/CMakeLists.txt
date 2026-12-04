@@ -78,6 +78,22 @@ target_include_directories(upf_datapath_api INTERFACE
 )
 target_link_libraries(upf_datapath_api INTERFACE upf_model)
 
+# control/usage — TS 29.244 usage reporting, written once for every flavour
+# (docs/ARCHITECTURE.md §6). Must not include a flavour header.
+add_library(upf_usage STATIC
+  control/usage/UrrConversion.cpp
+  control/usage/UsageReportingService.cpp
+  control/usage/N4UsageReportSender.cpp
+)
+target_link_libraries(upf_usage PUBLIC upf_datapath_api upf_model)
+
+# Unit tests (GoogleTest): cmake -DUPF_UNIT_TESTS=ON, then
+#   make upf_app_unit_tests && ./upf_app/test/upf_app_unit_tests
+option(UPF_UNIT_TESTS "Build the upf_app unit tests" OFF)
+if(UPF_UNIT_TESTS)
+  add_subdirectory(test)
+endif()
+
 # ==========================================================================
 # Common source files shared by both UPF_XDP and UPF_TC libraries
 #
