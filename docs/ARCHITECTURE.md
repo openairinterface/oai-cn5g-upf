@@ -201,8 +201,10 @@ class IDatapath {
   virtual void RemoveSession(uint64_t seid) = 0;
 
   // Usage reporting (only when Capabilities::urr).
-  virtual bool ReadUsage(uint64_t seid, uint32_t urr_id, UsageCounters&) = 0;
-  virtual void SetUsageLimit(uint64_t seid, uint32_t urr_id, UsageLimit) = 0;
+  virtual bool ReadUsage(
+      uint64_t seid, uint32_t urr_id, UsageCounters&) const = 0;
+  virtual void SetUsageLimit(
+      uint64_t seid, uint32_t urr_id, const UsageLimit&) = 0;
 };
 
 }  // namespace upf::dp
@@ -295,6 +297,11 @@ Usage reporting follows the same split:
 | Encode the Usage Report IE, send on N4 | `control/usage` → `control/n4` |
 | Count per (SEID, URR ID), watermark event, quota block | each flavour (`ReadUsage`, `SetUsageLimit`, `OnUsageLimitReached`) |
 | eBPF | PERCPU counter map + ring buffer for the watermark event |
+
+Until `IDatapath` exists, the usage part of the contract lives alone in
+`datapath/api/Usage.h` as `IUsageDatapath` (with `SetUsageEvents()` standing
+in for `Start()`) and `IUsageEvents`; `IDatapath` / `IDatapathEvents` will
+derive from them.
 
 Every multi-flavour feature follows the same pattern: neutral parsing in
 control/model, one implementation per flavour, advertised in `Capabilities`.
