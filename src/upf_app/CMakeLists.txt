@@ -86,6 +86,8 @@ add_library(upf_usage STATIC
   control/usage/N4UsageReportSender.cpp
 )
 target_link_libraries(upf_usage PUBLIC upf_datapath_api upf_model)
+# Linked into the upf binary by src/oai_upf/CMakeLists.txt (it needs the N4
+# stack from APP, resolved inside the binary's link group).
 
 # Unit tests (GoogleTest): cmake -DUPF_UNIT_TESTS=ON, then
 #   make upf_app_unit_tests && ./upf_app/test/upf_app_unit_tests
@@ -141,6 +143,7 @@ set(UPF_USER_SHARED_SOURCES
   user/wrappers/BPFMaps.cpp
   user/utils/bpf_utils.cpp
   user/utils/net_utils.cpp
+  datapath/ebpf/urr/EbpfUsageDatapath.cpp  # IUsageDatapath over the URR maps
 )
 
 

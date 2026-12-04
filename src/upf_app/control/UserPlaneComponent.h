@@ -25,6 +25,15 @@
 #include <string>
 #include "observer/SessionObserver.h"  // For ISessionObserver interface
 
+namespace upf::dp::ebpf {
+class EbpfUsageDatapath;
+}
+namespace upf::usage {
+class IClock;
+class IUsageReportSink;
+class UsageReportingService;
+}  // namespace upf::usage
+
 // Pipeline config types (PduSessionType, PipelineFeatureFlags, ProgIndex)
 // Included directly so control/ builds without needing the XDP skeleton.
 #include "upf_pipeline_config.h"
@@ -245,6 +254,16 @@ class UserPlaneComponent : public ISessionObserver {
 
   /// BPF data plane manager (entry programs + shared map ownership)
   std::shared_ptr<UPF_XDPProgram> upf_xdp_program_;
+
+  /// Usage reporting (URR enabled only), see SetupUsageReporting().
+  std::shared_ptr<upf::dp::ebpf::EbpfUsageDatapath> usage_datapath_;
+  std::shared_ptr<upf::usage::IUsageReportSink> usage_sender_;
+  std::shared_ptr<upf::usage::IClock> usage_clock_;
+  std::shared_ptr<upf::usage::UsageReportingService> usage_service_;
+
+  /// Wire control/usage to the eBPF URR maps and to N4.
+  void SetupUsageReporting();
+  void TearDownUsageReporting();
 
   /// N3 GTP-U interface name
   std::string gtp_interface_;

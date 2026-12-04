@@ -99,7 +99,7 @@ void SessionProgramManager::CreateSession(uint64_t seid) {
  *
  * Cleans up all BPF maps associated with this session:
  * - session_rules_enabled_map (tail call skip-chain flags)
- * - urr_config_map, urr_volume_counters_map (usage reporting state)
+ * - urr_limit_map, urr_volume_counters_map (usage reporting state)
  * - bar_config_map, bar_state_map (buffering state)
  * - mar_rules_map (ATSSS steering)
  * - QER TC-BPF program (if instantiated)
@@ -834,7 +834,7 @@ void SessionProgramManager::SetupSessionEnforcementPrograms(
     qer_programs_map_.erase(seid);
   }
 
-  // URR: make urr_config_map / urr_volume_counters_map match the session's
+  // URR: make urr_limit_map / urr_volume_counters_map match the session's
   // URRs. Called with an empty list too, so URRs removed by a Session
   // Modification leave the maps.
   if (auto urr = upf_xdp_program->GetUrrProgram()) {
@@ -997,7 +997,7 @@ void SessionProgramManager::PruneStaleRuleEntries(
  *   - MAR (Multi-Access Rules, Section 8.2.7, ATSSS only)
  * - Storing complete rule set in rules_match_pdr_map (shared by IP and
  *   ETH PDU sessions -- both keyed by SEID)
- * - Populating dedicated config maps (urr_config_map, bar_config_map,
+ * - Populating dedicated config maps (urr_limit_map, bar_config_map,
  *   mar_rules_map) and initializing runtime state (urr_volume_counters_map,
  *   bar_state_map) with BPF_NOEXIST to avoid overwriting active state
  * - Computing and storing rules_enabled flags for tail call skip-chain
@@ -1338,7 +1338,7 @@ void SessionProgramManager::CreatePipeline(
  *   - ETH PDU: eth_session_mapping_map (TEID keyed)
  * - Re-converting all rules (FAR/QER/URR/BAR/MAR) to BPF structures
  * - Updating BPF maps: session_pdrs, rules_match_pdr, sdf_filters
- * - Repopulating dedicated config maps (urr_config_map, bar_config_map,
+ * - Repopulating dedicated config maps (urr_limit_map, bar_config_map,
  *   mar_rules_map) and initializing runtime state with BPF_NOEXIST
  * - Recomputing rules_enabled flags for tail call skip-chain
  * - Launching async ARP table updates for modified endpoints
