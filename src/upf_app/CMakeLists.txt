@@ -61,8 +61,9 @@ set(CMAKE_C_FLAGS "-Wno-gnu-variable-sized-type-not-at-end")
 # Flavour-neutral libraries (docs/ARCHITECTURE.md §3-4)
 #
 # upf_model        plain data types (model/)       — depends on platform only
+# upf_datapath_api datapath contract (datapath/api) — depends on upf_model
 #
-# It may not include a flavour (simpleswitch/, user/, kernel/, dpdk) or
+# Neither may include a flavour (simpleswitch/, user/, kernel/, dpdk) or
 # control header. Header-only for now.
 # ==========================================================================
 add_library(upf_model INTERFACE)
@@ -70,6 +71,12 @@ target_include_directories(upf_model INTERFACE
   $<BUILD_INTERFACE:${SRC_TOP_DIR}/upf_app>
   $<BUILD_INTERFACE:${SRC_TOP_DIR}/${MOUNTED_COMMON}/3gpp>
 )
+
+add_library(upf_datapath_api INTERFACE)
+target_include_directories(upf_datapath_api INTERFACE
+  $<BUILD_INTERFACE:${SRC_TOP_DIR}/upf_app>
+)
+target_link_libraries(upf_datapath_api INTERFACE upf_model)
 
 # ==========================================================================
 # Common source files shared by both UPF_XDP and UPF_TC libraries
