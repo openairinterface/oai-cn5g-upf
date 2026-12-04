@@ -373,6 +373,7 @@ SessionOperationResult SessionManager::DeleteSession(uint64_t seid) {
     // Final usage reports (TERMR) before the counters go away.
     std::vector<upf::model::UsageReport> usage_reports;
     if (usage_) usage_reports = usage_->RemoveSession(seid);
+    pending_usage_reports_.erase(seid);
 
     session_program_manager_->RemovePipeline(seid);
 
@@ -423,6 +424,35 @@ std::shared_ptr<pfcp::pfcp_session> SessionManager::GetSession(
 void SessionManager::SetUsageReporting(
     std::shared_ptr<upf::usage::UsageReportingService> usage) {
   usage_ = std::move(usage);
+}
+
+//------------------------------------------------------------------------------
+std::vector<upf::model::UsageReport>
+SessionManager::TakeModificationUsageReports(
+    uint64_t seid, const itti_n4_session_modification_request* mod_req) {
+  std::vector<upf::model::UsageReport> reports;
+  std::lock_guard<std::mutex> lock(sessions_mutex_);
+
+  auto it = pending_usage_reports_.find(seid);
+  if (it != pending_usage_reports_.end()) {
+    reports = std::move(it->second);
+    pending_usage_reports_.erase(it);
+  }
+  if (!usage_ || !mod_req) return reports;
+
+  // Query URR (§7.5.4.10) or Query All URRs (PFCPSMReq-Flags QAURR).
+  const auto& ies = mod_req->pfcp_ies;
+  std::vector<upf::model::UsageReport> queried;
+  if (ies.pfcpsmreq_flags.first && ies.pfcpsmreq_flags.second.qaurr) {
+    queried = usage_->Query(seid, {});
+  } else if (!ies.query_urrs.empty()) {
+    std::vector<uint32_t> ids;
+    for (const auto& q : ies.query_urrs)
+      if (q.urr_id.first) ids.push_back(q.urr_id.second.urr_id);
+    queried = usage_->Query(seid, ids);
+  }
+  reports.insert(reports.end(), queried.begin(), queried.end());
+  return reports;
 }
 
 //------------------------------------------------------------------------------
@@ -577,13 +607,14 @@ SessionOperationResult SessionManager::ModifySession(
 
     // Usage reporting first: removed URRs are reported while the datapath
     // still has their counters (UpdateSession removes them).
-    std::vector<upf::model::UsageReport> usage_reports;
-    if (usage_)
-      usage_reports = usage_->ApplyUrrs(
+    if (usage_) {
+      auto removed = usage_->ApplyUrrs(
           seid, ModelUrrs(session), UrrsWithNewQuota(mod_req));
+      auto& pending = pending_usage_reports_[seid];
+      pending.insert(pending.end(), removed.begin(), removed.end());
+    }
 
-    auto result          = UpdateSession(session);
-    result.usage_reports = std::move(usage_reports);
+    auto result = UpdateSession(session);
 
     if (result.success) {
       Logger::upf_app().info(

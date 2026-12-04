@@ -84,6 +84,7 @@ add_library(upf_usage STATIC
   control/usage/UrrConversion.cpp
   control/usage/UsageReportingService.cpp
   control/usage/N4UsageReportSender.cpp
+  control/usage/UsageReportResponses.cpp
 )
 target_link_libraries(upf_usage PUBLIC upf_datapath_api upf_model)
 # Linked into the upf binary by src/oai_upf/CMakeLists.txt (it needs the N4

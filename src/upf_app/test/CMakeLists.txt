@@ -35,8 +35,10 @@ add_executable(upf_app_unit_tests
   usage/UsageReportingServiceTest.cpp
   usage/UsageReportEncoderTest.cpp
   usage/UrrConversionTest.cpp
+  usage/UsageReportResponsesTest.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../control/usage/UsageReportingService.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../control/usage/UrrConversion.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../control/usage/UsageReportResponses.cpp
 )
 target_include_directories(upf_app_unit_tests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../control/usage

@@ -67,8 +67,9 @@ struct SessionOperationResult {
   uint8_t failed_rule_type = 0;  ///< pfcp::FAILED_RULE_ID_TYPE_*
   uint32_t failed_rule_id  = 0;
 
-  /// Usage Reports the PFCP response must carry (TS 29.244 §7.5.5 / §7.5.7):
-  /// removed URRs on modification, every URR on deletion (trigger TERMR).
+  /// Usage Reports the Session Deletion Response must carry (TS 29.244
+  /// §7.5.7): the final report of every URR (trigger TERMR). Modification
+  /// reports are collected with TakeModificationUsageReports().
   std::vector<upf::model::UsageReport> usage_reports;
 
   SessionOperationResult() : success(false), message(""), seid(0) {}
@@ -177,6 +178,17 @@ class SessionManager {
    */
   void SetUsageReporting(
       std::shared_ptr<upf::usage::UsageReportingService> usage);
+
+  /**
+   * @brief Usage Reports for a Session Modification Response (§7.5.5).
+   *
+   * Returns the reports of URRs removed by the request (TERMR; pfcp_switch
+   * calls ModifySession() several times per request, so they are kept
+   * until taken) followed by the Query URR / QAURR results (IMMER,
+   * §7.5.4.10). Call once, after the last ModifySession() of the request.
+   */
+  std::vector<upf::model::UsageReport> TakeModificationUsageReports(
+      uint64_t seid, const itti_n4_session_modification_request* mod_req);
 
   // ==========================================================================
   // N4 Message Handlers
@@ -811,6 +823,11 @@ class SessionManager {
 
   /// TS 29.244 usage reporting (null when URR is disabled)
   std::shared_ptr<upf::usage::UsageReportingService> usage_;
+
+  /// Reports of URRs removed by the modification in progress, per SEID
+  /// (guarded by sessions_mutex_).
+  std::unordered_map<uint64_t, std::vector<upf::model::UsageReport>>
+      pending_usage_reports_;
 
   /// XDP program interface
   // std::shared_ptr<UPF_XDPProgram> xdp_program_;
