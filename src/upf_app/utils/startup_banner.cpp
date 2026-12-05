@@ -273,13 +273,13 @@ void DisplayDataPlaneStatus() {
   // ── URR maps (only if URR enabled)
   if (upf::IsUrrEnabled()) {
     Logger::upf_app().startup(
-        "│ urr_config_map                       │ %-36u │",
-        upf::GetMaxPduSessions());
+        "│ urr_limit_map                        │ %-36u │",
+        upf::GetMaxPduSessions() * upf::GetMaxPdrsPerSession());
     Logger::upf_app().startup(
         "│ urr_volume_counters_map              │ %-36u │",
-        upf::GetMaxPduSessions());
+        upf::GetMaxPduSessions() * upf::GetMaxPdrsPerSession());
     Logger::upf_app().startup(
-        "│ urr_report_ringbuf_map               │ %-36s │", "256 KB (ringbuf)");
+        "│ urr_event_ringbuf_map                │ %-36s │", "256 KB (ringbuf)");
   }
 
   // ── BAR maps (only if BAR enabled)
@@ -631,9 +631,9 @@ void DisplayPipelineConfig(const PipelineFeatureFlags& flags) {
          (1u << C_FAR) | (1u << C_MAR)},
         {"interface / ARP", "arp_table_map", (1u << C_FAR)},
         {"interface / ARP", "egress_ifindex", (1u << C_QTC)},
-        {"URR / BAR / MAR", "urr_config_map", (1u << C_URR)},
+        {"URR / BAR / MAR", "urr_limit_map", (1u << C_URR)},
         {"URR / BAR / MAR", "urr_volume_counters_map", (1u << C_URR)},
-        {"URR / BAR / MAR", "urr_report_ringbuf_map", (1u << C_URR)},
+        {"URR / BAR / MAR", "urr_event_ringbuf_map", (1u << C_URR)},
         {"URR / BAR / MAR", "bar_config_map", (1u << C_BAR)},
         {"URR / BAR / MAR", "bar_state_map", (1u << C_BAR)},
         {"URR / BAR / MAR", "bar_ddn_ringbuf_map", (1u << C_BAR)},

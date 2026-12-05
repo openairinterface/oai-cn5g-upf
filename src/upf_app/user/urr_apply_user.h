@@ -8,42 +8,23 @@
 #include <ProgramLifeCycle.hpp>
 #include <linux/bpf.h>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <vector>
 #include <xdp_urr_apply_skel.h>
 #include <wrappers/BPFMap.hpp>
 #include <wrappers/BPFMaps.h>
 #include "BPFProgram.h"
 #include "upf_network_config.h"
-#include <pfcp_urr.h>
-#include <urr_types.h> /* struct urr_config, URR_TRIGGER_* */
+#include <urr_types.h> /* struct urr_key / urr_volume / urr_limit */
 #include <pfcp_session.hpp>
 
 class BPFMaps;
 class BPFMap;
 
 using UrrProgramLifeCycle = ProgramLifeCycle<xdp_urr_apply_kern_c>;
-
-/**
- * @struct urr_map_key
- * @brief Compound BPF map key: {seid, urr_id}.
- */
-struct urr_map_key {
-  uint64_t seid;
-  uint32_t urr_id;
-  uint32_t _pad;
-} __attribute__((packed));
-
-/**
- * @struct urr_volume_t
- * @brief Per-URR volume counters maintained atomically by the data plane.
- */
-struct urr_volume_t {
-  uint64_t ul_octets;
-  uint64_t dl_octets;
-  uint64_t ul_packets;
-  uint64_t dl_packets;
-};
 
 /**
  * @class URRProgram
@@ -81,7 +62,7 @@ class URRProgram : public BPFProgram {
    * @brief Unload the XDP program.
    *
    * Delegates to lifecycle_->tearDown().
-   * @note Distinct from TearDown(seid, urrs) which removes session map entries.
+   * @note Distinct from RemoveSession(seid), which removes map entries.
    */
   void TearDown();
 
@@ -112,9 +93,10 @@ class URRProgram : public BPFProgram {
 
   /** @name Direct map accessors (urr_maps.h) */
   ///@{
-  std::shared_ptr<BPFMap> GetUrrConfigMap() const;
   std::shared_ptr<BPFMap> GetUrrVolumeMap() const;
-  std::shared_ptr<BPFMap> GetUrrReportRingbuf() const;
+  std::shared_ptr<BPFMap> GetUrrLimitMap() const;
+  /** @brief Raw ring buffer map, for ring_buffer__new(). */
+  struct bpf_map* GetUrrEventRingbuf() const;
   ///@}
 
   /** @brief Returns the number of maps in this skeleton. */
@@ -125,78 +107,28 @@ class URRProgram : public BPFProgram {
   // ==========================================================================
 
   /**
-   * @brief Configure all URRs for a new session.
+   * @brief Make the URR maps match the session's URRs.
    *
-   * Populates urr_config_map and initialises urr_volume_counters_map for
-   * each URR. Volume counters are inserted with BPF_NOEXIST so they start
-   * at zero without overwriting any existing data.
+   * Called on Session Establishment and on every Session Modification
+   * with the full URR list (an empty list removes them all):
+   *  - a new URR gets zeroed counters and an unarmed, unblocked limit;
+   *  - an existing URR keeps its counters and the limit user space armed;
+   *  - a URR no longer in the list is removed from both maps.
    *
-   * @param seid  PFCP session identifier.
-   * @param urrs  URR IEs from PFCP Session Establishment Request.
+   * Watermarks and blocking are set by EbpfUsageDatapath::SetUsageLimit().
+   *
+   * @param seid  PFCP session identifier (UP SEID).
+   * @param urrs  All URRs of the session.
    */
   void Setup(
       uint64_t seid, const std::vector<std::shared_ptr<pfcp::pfcp_urr>>& urrs);
 
   /**
-   * @brief Update a single URR for an existing session.
+   * @brief Remove every URR of a session from the maps (session deletion).
    *
-   * Overwrites the config entry (BPF_EXIST) without touching the
-   * volume counters in urr_volume_counters_map.
-   *
-   * @param seid  PFCP session identifier.
-   * @param urr   Updated URR IE from PFCP Session Modification Request.
+   * Does NOT send usage reports: the caller collects the final usage first.
    */
-  void Update(uint64_t seid, const std::shared_ptr<pfcp::pfcp_urr>& urr);
-
-  /**
-   * @brief Remove a single URR from all maps.
-   * @param seid    PFCP session identifier.
-   * @param urr_id  URR identifier to remove.
-   */
-  void Remove(uint64_t seid, uint32_t urr_id);
-
-  /**
-   * @brief Tear down all URRs for a session on deletion.
-   *
-   * Does NOT send usage reports -- caller is responsible for collecting
-   * final usage before calling TearDown().
-   *
-   * @param seid  PFCP session identifier.
-   * @param urrs  URRs to remove.
-   */
-  void TearDown(
-      uint64_t seid, const std::vector<std::shared_ptr<pfcp::pfcp_urr>>& urrs);
-
-  /**
-   * @brief Populate urr_config_map for a single URR.
-   * @param seid   PFCP session identifier.
-   * @param urr    URR IE to convert and write.
-   * @param flags  BPF_ANY / BPF_NOEXIST / BPF_EXIST.
-   */
-  void PopulateUrrConfigMap(
-      uint64_t seid, const std::shared_ptr<pfcp::pfcp_urr>& urr,
-      uint64_t flags = BPF_ANY);
-
-  /**
-   * @brief Initialise urr_volume_counters_map entry (BPF_NOEXIST).
-   *
-   * Creates a zero-initialised counter entry only if it does not already
-   * exist, preserving any in-flight accounting across session updates.
-   *
-   * @param seid    PFCP session identifier.
-   * @param urr_id  URR identifier.
-   */
-  void InitUrrVolumeMap(uint64_t seid, uint32_t urr_id);
-
-  /**
-   * @brief Read current volume counters for a URR.
-   * @param seid    PFCP session identifier.
-   * @param urr_id  URR identifier.
-   * @param[out] volume  Output volume counter struct.
-   * @return true if entry found and populated.
-   */
-  bool ReadVolumeCounters(
-      uint64_t seid, uint32_t urr_id, urr_volume_t& volume) const;
+  void RemoveSession(uint64_t seid);
 
  private:
   /**
@@ -214,12 +146,14 @@ class URRProgram : public BPFProgram {
    */
   void InitializeMaps();
 
-  /** @brief Build a urr_map_key from SEID and URR_ID (pad zeroed). */
-  static urr_map_key MakeKey(uint64_t seid, uint32_t urr_id);
+  /** @brief Build a urr_key from SEID and URR ID (pad zeroed). */
+  static struct urr_key MakeKey(uint64_t seid, uint32_t urr_id);
 
-  /** @brief Translate PFCP URR IE into BPF pfcp_urr struct. */
-  static void ConvertUrr(
-      const pfcp::pfcp_urr& pfcp_ie, struct pfcp_urr& bpf_urr);
+  /** @brief Create the counter / limit entries of a URR if missing. */
+  void InstallUrr(uint64_t seid, uint32_t urr_id);
+
+  /** @brief Remove one URR from both maps. */
+  void RemoveUrr(uint64_t seid, uint32_t urr_id);
 
   //----------------------------------------------------------------------------
   // Skeleton and lifecycle
@@ -232,8 +166,13 @@ class URRProgram : public BPFProgram {
   //----------------------------------------------------------------------------
   std::shared_ptr<BPFMaps> maps_;
   std::shared_ptr<BPFMap> urr_volume_counters_map_;
-  std::shared_ptr<BPFMap> urr_config_map_;
-  std::shared_ptr<BPFMap> urr_report_ringbuf_map_;
+  std::shared_ptr<BPFMap> urr_limit_map_;
+  struct bpf_map* urr_event_ringbuf_map_ = nullptr;
+
+  /** URR IDs installed in the maps, per SEID. The maps are keyed by
+   *  {SEID, URR ID}, so this is how a session's entries are found again. */
+  std::map<uint64_t, std::set<uint32_t>> installed_urrs_;
+  mutable std::mutex mutex_;
 };
 
 #endif /* URR_APPLY_USER_H_ */

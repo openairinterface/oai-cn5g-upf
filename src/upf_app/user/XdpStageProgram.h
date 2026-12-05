@@ -68,7 +68,7 @@ class XDPStageProgram : public BPFProgram {
    * Replaces all individual GetXxxMap() boilerplate.
    * Subclasses provide thin typed wrappers:
    *   std::shared_ptr<BPFMap> GetUrrConfigMap() const {
-   *     return GetMap("urr_config_map");
+   *     return GetMap("urr_limit_map");
    *   }
    *
    * @param name  BPF map name as declared in the kernel program.

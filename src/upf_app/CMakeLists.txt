@@ -58,6 +58,46 @@ include_directories(${SRC_TOP_DIR}/upf_app/kernel/tc)      # qer_maps.h
 set(CMAKE_C_FLAGS "-Wno-gnu-variable-sized-type-not-at-end")
 
 # ==========================================================================
+# Flavour-neutral libraries (docs/ARCHITECTURE.md §3-4)
+#
+# upf_model        plain data types (model/)       — depends on platform only
+# upf_datapath_api datapath contract (datapath/api) — depends on upf_model
+#
+# Neither may include a flavour (simpleswitch/, user/, kernel/, dpdk) or
+# control header. Header-only for now.
+# ==========================================================================
+add_library(upf_model INTERFACE)
+target_include_directories(upf_model INTERFACE
+  $<BUILD_INTERFACE:${SRC_TOP_DIR}/upf_app>
+  $<BUILD_INTERFACE:${SRC_TOP_DIR}/${MOUNTED_COMMON}/3gpp>
+)
+
+add_library(upf_datapath_api INTERFACE)
+target_include_directories(upf_datapath_api INTERFACE
+  $<BUILD_INTERFACE:${SRC_TOP_DIR}/upf_app>
+)
+target_link_libraries(upf_datapath_api INTERFACE upf_model)
+
+# control/usage — TS 29.244 usage reporting, written once for every flavour
+# (docs/ARCHITECTURE.md §6). Must not include a flavour header.
+add_library(upf_usage STATIC
+  control/usage/UrrConversion.cpp
+  control/usage/UsageReportingService.cpp
+  control/usage/N4UsageReportSender.cpp
+  control/usage/UsageReportResponses.cpp
+)
+target_link_libraries(upf_usage PUBLIC upf_datapath_api upf_model)
+# Linked into the upf binary by src/oai_upf/CMakeLists.txt (it needs the N4
+# stack from APP, resolved inside the binary's link group).
+
+# Unit tests (GoogleTest): cmake -DUPF_UNIT_TESTS=ON, then
+#   make upf_app_unit_tests && ./upf_app/test/upf_app_unit_tests
+option(UPF_UNIT_TESTS "Build the upf_app unit tests" OFF)
+if(UPF_UNIT_TESTS)
+  add_subdirectory(test)
+endif()
+
+# ==========================================================================
 # Common source files shared by both UPF_XDP and UPF_TC libraries
 #
 # Split into logical groups for readability.  Any file added to one library
@@ -104,6 +144,7 @@ set(UPF_USER_SHARED_SOURCES
   user/wrappers/BPFMaps.cpp
   user/utils/bpf_utils.cpp
   user/utils/net_utils.cpp
+  datapath/ebpf/urr/EbpfUsageDatapath.cpp  # IUsageDatapath over the URR maps
 )
 
 

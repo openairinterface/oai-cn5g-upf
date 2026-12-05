@@ -131,23 +131,8 @@ void SessionPrograms::CleanupBpfMapEntries() {
     return;
   }
 
-  // --- URR maps (config + volume counters) ---
-  if (IsURREnabled()) {
-    auto urr_cfg_map = upf_xdp_program_->GetMapByName("urr_config_map");
-    if (urr_cfg_map) {
-      urr_cfg_map->Remove(seid_);
-      Logger::upf_app().debug(
-          "  Removed urr_config_map entry for SEID=0x%016lx", seid_);
-    }
-
-    auto urr_vol_map =
-        upf_xdp_program_->GetMapByName("urr_volume_counters_map");
-    if (urr_vol_map) {
-      urr_vol_map->Remove(seid_);
-      Logger::upf_app().debug(
-          "  Removed urr_volume_counters_map entry for SEID=0x%016lx", seid_);
-    }
-  }
+  // --- URR maps (config + volume counters), keyed by {SEID, URR ID} ---
+  if (auto urr = upf_xdp_program_->GetUrrProgram()) urr->RemoveSession(seid_);
 
   // --- BAR maps (config + runtime buffering state) ---
   if (IsBAREnabled()) {

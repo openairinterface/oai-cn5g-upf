@@ -99,7 +99,7 @@ void SessionProgramManager::CreateSession(uint64_t seid) {
  *
  * Cleans up all BPF maps associated with this session:
  * - session_rules_enabled_map (tail call skip-chain flags)
- * - urr_config_map, urr_volume_counters_map (usage reporting state)
+ * - urr_limit_map, urr_volume_counters_map (usage reporting state)
  * - bar_config_map, bar_state_map (buffering state)
  * - mar_rules_map (ATSSS steering)
  * - QER TC-BPF program (if instantiated)
@@ -148,10 +148,7 @@ void SessionProgramManager::RemoveSession(uint64_t seid) {
     }
 
     // Clean up URR/BAR/MAR dedicated config + runtime state maps
-    auto urr_cfg_map = upf_xdp_program->GetMapByName("urr_config_map");
-    if (urr_cfg_map) urr_cfg_map->Remove(seid);
-    auto urr_vol_map = upf_xdp_program->GetMapByName("urr_volume_counters_map");
-    if (urr_vol_map) urr_vol_map->Remove(seid);
+    if (auto urr = upf_xdp_program->GetUrrProgram()) urr->RemoveSession(seid);
     auto bar_cfg_map = upf_xdp_program->GetMapByName("bar_config_map");
     if (bar_cfg_map) bar_cfg_map->Remove(seid);
     auto bar_st_map = upf_xdp_program->GetMapByName("bar_state_map");
@@ -837,13 +834,14 @@ void SessionProgramManager::SetupSessionEnforcementPrograms(
     qer_programs_map_.erase(seid);
   }
 
-  // URR: populate urr_config_map + initialise urr_volume_counters_map.
-  if ((rules_flags & RULE_URR_ENABLED) && !session->urrs.empty()) {
-    auto urr = upf_xdp_program->GetUrrProgram();
-    if (urr) {
-      logger.debug("Setup URRProgram for SEID=" SEID_FMT, seid);
-      urr->Setup(seid, session->urrs);
-    }
+  // URR: make urr_limit_map / urr_volume_counters_map match the session's
+  // URRs. Called with an empty list too, so URRs removed by a Session
+  // Modification leave the maps.
+  if (auto urr = upf_xdp_program->GetUrrProgram()) {
+    logger.debug("Setup URRProgram for SEID=" SEID_FMT, seid);
+    static const std::vector<std::shared_ptr<pfcp::pfcp_urr>> kNoUrrs;
+    urr->Setup(
+        seid, (rules_flags & RULE_URR_ENABLED) ? session->urrs : kNoUrrs);
   }
 
   // BAR: populate bar_config_map + initialise bar_state_map.
@@ -999,7 +997,7 @@ void SessionProgramManager::PruneStaleRuleEntries(
  *   - MAR (Multi-Access Rules, Section 8.2.7, ATSSS only)
  * - Storing complete rule set in rules_match_pdr_map (shared by IP and
  *   ETH PDU sessions -- both keyed by SEID)
- * - Populating dedicated config maps (urr_config_map, bar_config_map,
+ * - Populating dedicated config maps (urr_limit_map, bar_config_map,
  *   mar_rules_map) and initializing runtime state (urr_volume_counters_map,
  *   bar_state_map) with BPF_NOEXIST to avoid overwriting active state
  * - Computing and storing rules_enabled flags for tail call skip-chain
@@ -1340,7 +1338,7 @@ void SessionProgramManager::CreatePipeline(
  *   - ETH PDU: eth_session_mapping_map (TEID keyed)
  * - Re-converting all rules (FAR/QER/URR/BAR/MAR) to BPF structures
  * - Updating BPF maps: session_pdrs, rules_match_pdr, sdf_filters
- * - Repopulating dedicated config maps (urr_config_map, bar_config_map,
+ * - Repopulating dedicated config maps (urr_limit_map, bar_config_map,
  *   mar_rules_map) and initializing runtime state with BPF_NOEXIST
  * - Recomputing rules_enabled flags for tail call skip-chain
  * - Launching async ARP table updates for modified endpoints
@@ -2334,55 +2332,6 @@ bool SessionProgramManager::GetMarForPdr(
 //------------------------------------------------------------------------------
 // Dedicated BPF Map Population — Runtime State Initialization
 //------------------------------------------------------------------------------
-
-/**
- * @brief Populate urr_config_map and initialize urr_volume_counters_map
- *
- * Stores the URR configuration in the BPF urr_config_map (key: SEID)
- * for threshold/quota checking by the data path (urr_apply.c).
- *
- * Also initializes urr_volume_counters_map (volume counters) to zero using
- * BPF_NOEXIST to avoid overwriting counters for active measurements
- * during session modification.
- *
- * @param upf_xdp_program XDP program containing the BPF maps
- * @param seid Session Endpoint Identifier (map key)
- * @param urr_config Converted URR configuration to store
- *
- * @see 3GPP TS 29.244 Section 8.2.44-48 - URR IEs
- */
-void SessionProgramManager::PopulateUrrConfigMap(
-    std::shared_ptr<UPF_XDPProgram> upf_xdp_program, uint64_t seid,
-    const struct pfcp_urr& urr_config) {
-  if (!upf_xdp_program) return;
-
-  // Store config in urr_config_map (key: seid)
-  auto cfg_map = upf_xdp_program->GetMapByName("urr_config_map");
-  if (cfg_map) {
-    int ret = cfg_map->Update(seid, urr_config, BPF_ANY);
-    if (ret != 0) {
-      Logger::upf_app().error(
-          "Failed to update urr_config_map for SEID=" SEID_FMT, seid);
-    }
-  }
-
-  // Initialize volume counters to zero (key: seid)
-  auto vol_map = upf_xdp_program->GetMapByName("urr_volume_counters_map");
-  if (vol_map) {
-    // urr_volume is {ul_bytes, dl_bytes, ul_packets, dl_packets,
-    //                total_bytes, total_packets} — all zero
-    uint8_t zeros[48] = {0};                    // sizeof(urr_volume) = 48
-    vol_map->Update(seid, zeros, BPF_NOEXIST);  // Don't overwrite existing
-  }
-
-  Logger::upf_app().debug(
-      "URR config populated for SEID=" SEID_FMT
-      " URR_ID=%u "
-      "[volth=%u timth=%u perio=%u]",
-      seid, urr_config.urr_id, (unsigned) urr_config.reporting_triggers.volth,
-      (unsigned) urr_config.reporting_triggers.timth,
-      (unsigned) urr_config.reporting_triggers.perio);
-}
 
 //------------------------------------------------------------------------------
 /**
