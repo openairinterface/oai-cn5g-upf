@@ -88,15 +88,15 @@ static __always_inline bool bar_submit_ddn(
  *        only place a DDN is produced.
  *
  *   1. No DDN if no FAR asked to notify the CP (NOCP, §8.2.26).
- *   2. A DDN is due if the notification latch is clear, or if a non-zero
- *      Downlink Data Notification Delay (§8.2.28) has passed since the
- *      last DDN.
+ *   2. A DDN is due only if the notification latch is clear: one DDN per
+ *      buffering period, until the latch is re-armed.
  *   3. A compare-and-swap to NOTIFY_CLAIMED lets exactly one CPU send it.
- *   4. On success the send time is stored. If the ring is full, the old
- *      value is restored so that the next packet tries again.
+ *   4. On success the send time is stored. If the ring is full, the latch is
+ *      cleared again so that the next packet tries again.
  *
- * The delay is used as a repeat gap, not as a delay before the first DDN
- * (see bar_config.dl_notification_delay_50ms).
+ * The Downlink Data Notification Delay (§8.2.28) is not applied: the UPF does
+ * not advertise the DDND feature (§8.2.25), so the CP function does not send
+ * it, and the DDN is sent for the first buffered DL packet.
  *
  * @param seid   PFCP session ID
  * @param cfg    BAR configuration (map value)
@@ -116,34 +116,19 @@ static __always_inline void bar_notify_if_due(
     return;
   }
 
-  /* (2) Is a DDN due? Remember the value the compare-and-swap must replace. */
-  __u64 last_ddn = state->last_ddn_ns;
-  __u64 expected;
-
-  if (last_ddn == NOTIFY_FREE) {
-    /* Notification latch clear: no DDN since the entry was created or last
-     * re-armed. */
-    expected = NOTIFY_FREE;
-  } else if (
-      (last_ddn & NOTIFY_CLAIMED) == 0 &&
-      cfg->dl_notification_delay_50ms != 0 &&
-      (now_ns - last_ddn) >=
-          (__u64) cfg->dl_notification_delay_50ms * 50000000ULL) {
-    /* A DDN was sent, none is in flight, and the non-zero delay has passed
-     * since it (§8.2.28: the IE is in 50 ms units, 1 unit = 50 000 000 ns):
-     * send a repeat DDN. */
-    expected = last_ddn;
-  } else {
+  /* (2) Is a DDN due? Only while the notification latch is clear: no DDN
+   * since the entry was created or last re-armed. */
+  if (state->last_ddn_ns != NOTIFY_FREE) {
     bpf_debug(
         "BAR: DDN suppressed for SEID=%llu — "
-        "already delivered or in flight (§8.2.28)",
+        "already delivered or in flight",
         seid);
     return;
   }
 
   /* (3) Only the CPU whose compare-and-swap succeeds submits the DDN event. */
   if (__sync_val_compare_and_swap(
-          &state->last_ddn_ns, expected, NOTIFY_CLAIMED) != expected) {
+          &state->last_ddn_ns, NOTIFY_FREE, NOTIFY_CLAIMED) != NOTIFY_FREE) {
     bpf_debug(
         "BAR: DDN not sent for SEID=%llu — "
         "notification latch changed meanwhile",
@@ -156,8 +141,8 @@ static __always_inline void bar_notify_if_due(
    * readers only, reads 0. */
   state->notification_sent = 0;
 
-  /* (4) Store the send time only if the submit succeeded; otherwise restore
-   * the previous value, so that the next DL packet tries again. */
+  /* (4) Store the send time only if the submit succeeded; otherwise clear
+   * the latch again, so that the next DL packet tries again. */
   if (bar_submit_ddn(seid, cfg, pctx, now_ns)) {
     /* Bit 63 is kept clear so that a send time never equals NOTIFY_CLAIMED. */
     state->last_ddn_ns       = now_ns & ~NOTIFY_CLAIMED;
@@ -165,11 +150,10 @@ static __always_inline void bar_notify_if_due(
     return;
   }
 
-  state->last_ddn_ns       = expected;
-  state->notification_sent = (expected == NOTIFY_FREE) ? 0 : 1;
+  state->last_ddn_ns = NOTIFY_FREE;
 
   bpf_debug(
-      "BAR: notification latch restored for SEID=%llu — "
+      "BAR: notification latch cleared for SEID=%llu — "
       "ring full, next DL packet retries",
       seid);
   return;
@@ -213,8 +197,8 @@ int bar_apply(struct xdp_md* ctx) {
   }
 
   bpf_debug(
-      "BAR: BAR-ID=%u, buf_pkt_cnt=%u, ddn_delay=%u x50ms", cfg->bar_id,
-      cfg->suggested_buf_pkt_cnt, cfg->dl_notification_delay_50ms);
+      "BAR: BAR-ID=%u, buf_pkt_cnt=%u", cfg->bar_id,
+      cfg->suggested_buf_pkt_cnt);
 
   /* ---------------------------------------------------------------- */
   /*  Step 2: Lookup or initialize buffering state                    */
@@ -255,7 +239,7 @@ int bar_apply(struct xdp_md* ctx) {
   __u64 now_ns = bpf_ktime_get_ns();
 
   /* ---------------------------------------------------------------- */
-  /*  Step 3: DDN, if due (NOCP gate and notification latch, §8.2.28) */
+  /*  Step 3: DDN, if due (NOCP gate and notification latch)          */
   /* ---------------------------------------------------------------- */
   bar_notify_if_due(seid, cfg, state, pctx, now_ns);
 

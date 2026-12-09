@@ -64,10 +64,10 @@ plus 64 B of GTP-U headroom plus bookkeeping. A packet over any bound is
 dropped (drop-tail); the ones already held are kept.
 
 The UPF's own bounds and the maximum hold time always apply. On the eBPF
-datapath, the XDP BAR program also applies a BAR sent by the SMF, that is its
-Suggested Buffering Packets Count and its Downlink Data Notification Delay
-(TS 29.244 §8.2.28), with the differences listed in §7. The SMF does not need
-to send a BAR.
+datapath, the XDP BAR program also applies the Suggested Buffering Packets
+Count of a BAR sent by the SMF, with the differences listed in §7. It does
+not apply the Downlink Data Notification Delay (TS 29.244 §8.2.28; see §7).
+The SMF does not need to send a BAR.
 
 ## 4. How it behaves
 
@@ -88,9 +88,7 @@ to send a BAR.
 
 **Normally one Downlink Data Report per buffering period.** The first packet
 that hits the buffering rule sends the report; later packets are held without
-another one. The UPF reports again only in these cases (and, on the eBPF
-datapath, when a BAR sets a non-zero Downlink Data Notification Delay; see
-§7):
+another one. The UPF reports again only in these cases:
 
 * The report could not be queued, for example because the association has no
   usable SMF address. On the simple switch it is retried with the next packet,
@@ -103,9 +101,7 @@ datapath, when a BAR sets a non-zero Downlink Data Notification Delay; see
 * The maximum hold time expired (below).
 
 **When the notification is re-armed.** After the first report of a buffering
-period, the UPF reports again only once the notification latch is re-armed,
-or, on the eBPF datapath, once a BAR's Downlink Data Notification Delay
-allows a repeat:
+period, the UPF reports again only once the notification latch is re-armed:
 
 | **Event** | **Simple switch** (per PDR) | **eBPF / XDP** (per session, `bar_state.last_ddn_ns`) |
 | --- | --- | --- |
@@ -116,7 +112,6 @@ allows a repeat:
 | The SMF does not answer a Downlink Data Report | cleared | cleared |
 | A Downlink Data Report could not be queued | cleared at the next once-per-second check | cleared at once |
 | The maximum hold time expires while packets are held | cleared | cleared |
-| A BAR sets a non-zero Downlink Data Notification Delay | not applied | a new report is allowed once that delay has passed since the last one |
 | The DDN ring buffer is full when the report is due | — | the latch is restored, so the next DL packet tries again |
 | The session is deleted | the rules are deleted | the state is erased |
 
@@ -148,9 +143,7 @@ and the next packet can send a new DLDR. The default, 20 s, is
 longer than the AMF's paging budget. The check runs every second. The maximum
 hold time re-arms the notification only for a session that holds packets.
 With `enable_dl_buffering: no`, or when eBPF capture is off, a report that the
-SMF answered is not repeated until the SMF changes the rules, unless, on the
-eBPF datapath, a BAR sets a non-zero Downlink Data Notification Delay (see
-§7).
+SMF answered is not repeated until the SMF changes the rules.
 
 **Session end.** A Session Deletion, an association release or a heartbeat
 give-up discards what the session holds. Packets still in flight for it are
@@ -270,10 +263,11 @@ to the simple switch as well, because it is the same binary.
   only the PDR ID. TS 29.244 asks for the QFI (Downlink Data Service
   Information) over N4 when it is known.
 * **BAR parameters.** The UPF does not advertise the DDND, DLBD or UDBC
-  features. The eBPF datapath still applies a BAR's Downlink Data Notification
-  Delay, as the minimum gap between repeated reports rather than as a delay
-  before the first one, and its Suggested Buffering Packets Count, to downlink
-  packets only. The simple switch applies neither.
+  features. Neither datapath applies a BAR's Downlink Data Notification Delay
+  (TS 29.244 §8.2.28): the report is sent for the first buffered downlink
+  packet, and the eBPF datapath logs a warning when a BAR carries the IE. The
+  eBPF datapath applies a BAR's Suggested Buffering Packets Count, to downlink
+  packets only; the simple switch does not.
 * **One notification per session on eBPF.** The eBPF datapath keeps one
   notification latch per session, the simple switch one per PDR. TS 29.244
   asks for a report per QoS flow and FAR in 5GC. With the OAI SMF, which
@@ -281,10 +275,7 @@ to the simple switch as well, because it is the same binary.
 * **No repeated report without held packets.** The maximum hold time re-arms
   the notification only for a session that holds packets. With
   `enable_dl_buffering: no`, or when eBPF capture is off, a report that the SMF
-  answered is not repeated until the SMF changes the rules. The exception is
-  the eBPF datapath with a BAR that sets a non-zero Downlink Data Notification
-  Delay: a DL packet that arrives at least that delay after the last report
-  triggers a new one.
+  answered is not repeated until the SMF changes the rules.
 * **NOCP without BUFF.** TS 29.244 allows NOCP only together with BUFF, and the
   OAI SMF always sets both. If a FAR carries NOCP without BUFF, the datapaths
   differ. The simple switch sends a Downlink Data Report for the first such

@@ -174,12 +174,17 @@ void BARProgram::ConvertBar(
     cfg.suggested_buf_pkt_cnt =
         bar.suggested_buffering_packets_count.second.packet_count;
   /*
-   * Downlink Data Notification Delay (§8.2.28): kept in the IE's unit (50 ms);
-   * xdp_bar_apply multiplies by 50 000 000 ns.
+   * Downlink Data Notification Delay (§8.2.28) is not applied. Table 7.5.2.6-1
+   * lets the CP function send it only to a UP function that advertises DDND
+   * (§8.2.25), and this UPF does not (upf_n4.cpp). The DDN is sent for the
+   * first buffered DL packet.
    */
   if (bar.downlink_data_notification_delay.first)
-    cfg.dl_notification_delay_50ms =
-        bar.downlink_data_notification_delay.second.delay_value;
+    Logger::upf_app().warn(
+        "BARProgram: BAR %u carries a Downlink Data Notification Delay "
+        "(%u x 50 ms), but DDND is not supported -- ignored, the DDN is sent "
+        "for the first buffered DL packet",
+        cfg.bar_id, bar.downlink_data_notification_delay.second.delay_value);
   /*
    * NOCP (Apply Action, §8.2.26) is carried by the FAR, not by the BAR IE, so
    * the caller derives it (DeriveNotifyCp) and it is only stored here. The XDP

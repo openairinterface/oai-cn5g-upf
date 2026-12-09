@@ -48,8 +48,7 @@ static_assert(
     offsetof(struct bar_config, suggested_buf_pkt_cnt) == 4,
     "bar_config.suggested_buf_pkt_cnt @4");
 static_assert(
-    offsetof(struct bar_config, dl_notification_delay_50ms) == 6,
-    "bar_config.dl_notification_delay_50ms @6");
+    offsetof(struct bar_config, reserved) == 6, "bar_config.reserved @6");
 static_assert(
     offsetof(struct bar_config, notify_cp) == 7, "bar_config.notify_cp @7");
 

@@ -24,9 +24,8 @@
  * Model limits: one bar_config and one bar_state per SEID, so one BAR and
  * one notification latch per session. A second buffering PDR in the same
  * session shares that latch: its packets trigger no DDN of their own until
- * the latch is re-armed or, with a non-zero Downlink Data Notification
- * Delay, until that delay has passed since the last DDN. TS 29.244 §5.2.3.1
- * asks for a report per QoS flow and FAR in 5GC.
+ * the latch is re-armed. TS 29.244 §5.2.3.1 asks for a report per QoS flow
+ * and FAR in 5GC.
  */
 struct bar_config {
   /**
@@ -41,14 +40,11 @@ struct bar_config {
    */
   __u16 suggested_buf_pkt_cnt;
   /**
-   * Downlink Data Notification Delay (§8.2.28), in 50 ms units as in the IE.
-   * UPF-specific use: TS 29.244 defines it as a delay between receiving a DL
-   * packet and notifying the CP function; the BAR program submits the first
-   * DDN at once and uses the value as the minimum gap before a repeat DDN.
-   * 0 = no repeat until the notification latch is re-armed. The UPF does not
-   * advertise the DDND feature.
+   * Always 0. Keeps notify_cp at offset 7. There is no Downlink Data
+   * Notification Delay (§8.2.28) here: the UPF does not advertise the DDND
+   * feature (§8.2.25) and does not apply that IE.
    */
-  __u8 dl_notification_delay_50ms;
+  __u8 reserved;
   /**
    * 1 = the CP function asked to be notified (Apply Action NOCP, §8.2.26).
    * Setup() sets it when a FAR that references this BAR has NOCP, without
@@ -104,9 +100,8 @@ struct bar_config {
 struct bar_state {
   /**
    * Notification latch (see above). 64-bit: it holds a bpf_ktime_get_ns()
-   * send time, and a 32-bit nanosecond count wraps after about 4.29 s, less
-   * than the longest Downlink Data Notification Delay (255 x 50 ms = 12.75 s).
-   * Bit 63 is the NOTIFY_CLAIMED sentinel.
+   * send time, which a 32-bit nanosecond count could not hold without
+   * wrapping (about 4.29 s). Bit 63 is the NOTIFY_CLAIMED sentinel.
    */
   __u64 last_ddn_ns;
   /**

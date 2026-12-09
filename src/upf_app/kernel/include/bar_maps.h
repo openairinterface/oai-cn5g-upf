@@ -18,8 +18,8 @@
  * @brief Per-session BAR buffering configuration.
  *
  * Key:   __u64              SEID
- * Value: struct bar_config  {bar_id, suggested_buf_pkt_cnt,
- *                            dl_notification_delay_50ms, notify_cp}
+ * Value: struct bar_config  {bar_id, suggested_buf_pkt_cnt, reserved,
+ *                            notify_cp}
  * Size:  MAX_PDU_SESSIONS
  *
  * Written by BARProgram::Setup() (the session has a BAR) or
@@ -77,9 +77,7 @@ struct {
  *
  * Producer: xdp_bar_apply_kern.c submits a struct bar_ddn_event when a DL
  *           packet reaches the BAR program with bar_config.notify_cp set
- *           and the notification latch clear, or, with a non-zero
- *           Downlink Data Notification Delay, at least that delay after
- *           the last DDN.
+ *           and the notification latch clear.
  * Consumer: control/BarDdnConsumer.cpp, which turns each well-formed
  *           event of a live session into a PFCP Session Report Request
  *           (§7.5.8) with a Downlink Data Report for the SMF.
