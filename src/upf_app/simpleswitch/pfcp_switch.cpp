@@ -28,6 +28,8 @@
 #include <sys/uio.h>
 
 #include "common_defs.h"
+#include "control/usage/N4UsageReportSender.h"
+#include "control/usage/UsageReportResponses.h"
 #include "itti.hpp"
 #include "logger.hpp"
 #include "csum.hpp"
@@ -1042,8 +1044,8 @@ pfcp_switch::pfcp_switch()
     pdn_if_index = -1;
     setup_pdn_interfaces();
 
-    // Usage reporting for the simple switch. The BPF datapath measures in
-    // urr_config_map and reports from its own path, so this thread is only
+    // Usage reporting for the simple switch. The BPF datapath reports
+    // through control/usage (UsageReportingService), so this thread is only
     // started here.
     if (upf_cfg.enable_urr) {
       thread_usage_report_ = std::thread(&pfcp_switch::usage_report_loop, this);
@@ -1801,8 +1803,8 @@ void pfcp_switch::handle_pfcp_session_establishment_request(
 
       // ---- Create URRs (BPF only) — §7.5.2.4 Create URR IE ----------------
       // pfcp_session::create(urr) populates session->urrs so that
-      // SessionProgramManager::CreatePipeline can populate urr_config_map and
-      // urr_volume_counters_map in the BPF program.
+      // SessionProgramManager::CreatePipeline can create the urr_limit_map and
+      // urr_volume_counters_map entries in the BPF program.
       // enable_urr gate: when URR is disabled, skip SMF-sent Create URR IEs
       // (Open5GS/Free5GC SMFs send URRs regardless of the UPF's local setting).
       if (upf_cfg.enable_urr) {
@@ -2045,8 +2047,8 @@ void pfcp_switch::handle_pfcp_session_modification_request(
     }
 
     // ---- Remove URRs (BPF only) — §7.5.4.8 Remove URR IE -------------------
-    // Removes URR from session->urrs so the BPF urr_config_map entry is
-    // cleaned up on the next ModifyPipeline call via call_datapath().
+    // Removes URR from session->urrs; the next ModifyPipeline call via
+    // call_datapath() reports it (TERMR) and removes its BPF map entries.
     // enable_urr gate (see establishment path).
     if (upf_cfg.enable_urr) {
       if (cause.cause_value == CAUSE_VALUE_REQUEST_ACCEPTED) {
@@ -2175,7 +2177,7 @@ void pfcp_switch::handle_pfcp_session_modification_request(
 
     // ---- Create URRs (BPF only) — §7.5.4.4 Create URR IE -------------------
     // Populates session->urrs so that SessionProgramManager::ModifyPipeline
-    // can write urr_config_map entries for the new URRs.
+    // can create the BPF URR map entries for the new URRs.
     // enable_urr gate (see establishment path).
     if (upf_cfg.enable_urr) {
       if (cause.cause_value == CAUSE_VALUE_REQUEST_ACCEPTED) {
@@ -2257,9 +2259,8 @@ void pfcp_switch::handle_pfcp_session_modification_request(
 
       // ---- Update URRs (BPF only) — §7.5.4.11 Update URR IE ----------------
       // Updates reporting triggers, thresholds, and quotas in session->urrs.
-      // urr_config_map is repopulated by ModifyPipeline;
-      // urr_volume_counters_map counters are preserved (BPF_NOEXIST semantics
-      // in PopulateUrrConfigMap).
+      // UsageReportingService re-arms the URR's limits on the next
+      // ModifyPipeline; urr_volume_counters_map counters are preserved.
       // enable_urr gate (see establishment path).
       if (upf_cfg.enable_urr) {
         for (auto it : req->pfcp_ies.update_urrs) {
@@ -2326,6 +2327,22 @@ void pfcp_switch::handle_pfcp_session_modification_request(
         failed_rule.rule_id_value = datapath.failed_rule_id;
         resp->pfcp_ies.set(failed_rule);
       }
+
+      // Usage Reports (§7.5.5): removed URRs (TERMR), Query URR / QAURR
+      // (IMMER). Reports beyond the first go in Session Report Requests.
+      if (session_manager) {
+        std::optional<pfcp::query_urr_reference_t> query_ref;
+        if (req->pfcp_ies.query_urr_reference.first)
+          query_ref = req->pfcp_ies.query_urr_reference.second;
+        const pfcp::fseid_t cp_fseid = session->cp_fseid;
+        ::upf::usage::AddToModificationResponse(
+            session_manager->TakeModificationUsageReports(
+                session->get_up_seid(), req),
+            query_ref, resp->pfcp_ies,
+            [cp_fseid](const auto& report, const auto& ref) {
+              ::upf::usage::N4UsageReportSender::Send(cp_fseid, report, ref);
+            });
+      }
     }
 
     // Re-programme the rate limiters. This is the hook that matters in
@@ -2379,9 +2396,18 @@ void pfcp_switch::handle_pfcp_session_deletion_request(
 
     if (isBpfAccelerationEnabled) {
       Logger::upf_app().info("Delete datapath");
-      call_datapath(
+      const SessionOperationResult datapath = call_datapath(
           nullptr, nullptr, req, session, session_manager,
           &SessionManager::RemoveSession);
+
+      // Final Usage Reports (§7.5.7, TERMR); beyond the first, in Session
+      // Report Requests sent before this response.
+      const pfcp::fseid_t cp_fseid = session->cp_fseid;
+      ::upf::usage::AddToDeletionResponse(
+          datapath.usage_reports, resp->pfcp_ies,
+          [cp_fseid](const auto& report, const auto& ref) {
+            ::upf::usage::N4UsageReportSender::Send(cp_fseid, report, ref);
+          });
     }
 
     remove_pfcp_session(s);

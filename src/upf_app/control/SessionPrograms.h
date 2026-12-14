@@ -53,7 +53,7 @@ class SessionPrograms {
    *   1. Tear down QERTCProgram (TC-BPF rate shaping classes) — must precede
    *      BPF map cleanup so QER map entries still exist for TearDown().
    *   2. Remove per-session BPF map entries:
-   *        urr_config_map, urr_volume_counters_map  (if URR enabled)
+   *        urr_limit_map, urr_volume_counters_map  (if URR enabled)
    *        bar_config_map, bar_state_map   (if BAR enabled)
    *        mar_rules_map                   (if MAR enabled)
    *        session_rules_enabled_map       (always)

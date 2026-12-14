@@ -35,22 +35,24 @@
 #include "urr_maps.h"
 
 /* ========================================================================== */
-/*                      VOLUME MEASUREMENT (§8.2.45)                          */
+/*                      VOLUME MEASUREMENT (§8.2.44)                          */
 /* ========================================================================== */
 
-/**
- * @brief Update volume counters for this packet
- *
- * Atomically increments byte and packet counters for the current
- * direction (UL or DL) and totals. Uses __sync_fetch_and_add()
- * which compiles to BPF_ATOMIC_ADD (requires kernel >= 5.12).
- *
- * @param vol Pointer to volume counters in map
- * @param pkt_len Packet length in bytes (L2 frame)
- * @param is_uplink true for uplink, false for downlink
+/*
+ * The datapath only counts and enforces what user space armed
+ * (docs/ARCHITECTURE.md §6). Reporting triggers, measurement windows and
+ * quotas are evaluated by control/usage/UsageReportingService.
  */
-static __always_inline void urr_update_volume(
-    struct urr_volume* vol, __u32 pkt_len, bool is_uplink) {
+
+/**
+ * @brief Add one packet to the URR's cumulative counters.
+ *
+ * __sync_fetch_and_add() with the result unused compiles to BPF_ATOMIC_ADD
+ * (no BPF_FETCH, so no -mcpu=v3 needed). The packet timestamps are plain
+ * stores: a racing CPU may write a slightly older last_packet_ns.
+ */
+static __always_inline void urr_count(
+    struct urr_volume* vol, __u32 pkt_len, bool is_uplink, __u64 now_ns) {
   if (is_uplink) {
     __sync_fetch_and_add(&vol->ul_bytes, pkt_len);
     __sync_fetch_and_add(&vol->ul_packets, 1);
@@ -58,239 +60,50 @@ static __always_inline void urr_update_volume(
     __sync_fetch_and_add(&vol->dl_bytes, pkt_len);
     __sync_fetch_and_add(&vol->dl_packets, 1);
   }
-
-  __sync_fetch_and_add(&vol->total_bytes, pkt_len);
-  __sync_fetch_and_add(&vol->total_packets, 1);
+  if (vol->first_packet_ns == 0) vol->first_packet_ns = now_ns;
+  vol->last_packet_ns = now_ns;
 }
 
-/* ========================================================================== */
-/*                     USAGE REPORT SUBMISSION (§7.2.5)                       */
-/* ========================================================================== */
+/**
+ * @brief true when an armed watermark is reached.
+ *
+ * Reads the counters after this CPU's add, so a crossing is never missed;
+ * several CPUs may see it at once (user space ignores duplicates).
+ */
+static __always_inline bool urr_watermark_reached(
+    const struct urr_limit* lim, const struct urr_volume* vol) {
+  __u64 ul = vol->ul_bytes;
+  __u64 dl = vol->dl_bytes;
+
+  if (lim->ul_watermark && ul >= lim->ul_watermark) return true;
+  if (lim->dl_watermark && dl >= lim->dl_watermark) return true;
+  if (lim->total_watermark && ul + dl >= lim->total_watermark) return true;
+  return false;
+}
 
 /**
- * @brief Submit a Usage Report event to userspace via ringbuf
+ * @brief Tell user space that a watermark of {seid, urr_id} was reached.
  *
- * Reserves space in the ringbuf, fills the event, and submits it.
- * If the ringbuf is full, the report is silently dropped.
- *
- * @param seid PFCP session ID
- * @param cfg URR configuration (for urr_id, monitoring_time)
- * @param vol Current volume counters (snapshot, not atomic read)
- * @param trigger Which reporting trigger fired (URR_TRIGGER_*)
- * @param now_ns Current timestamp from bpf_ktime_get_ns()
+ * armed is cleared only once the event is reserved: a full ring delays the
+ * event to a later packet instead of losing it.
  */
-static __always_inline void urr_submit_report(
-    __u64 seid, struct urr_config* cfg, struct urr_volume* vol, __u8 trigger,
-    __u64 now_ns) {
-  struct urr_report_event* evt =
-      bpf_ringbuf_reserve(&urr_report_ringbuf_map, sizeof(*evt), 0);
+static __always_inline void urr_emit_event(
+    struct urr_limit* lim, const struct urr_key* key) {
+  struct urr_event* evt =
+      bpf_ringbuf_reserve(&urr_event_ringbuf_map, sizeof(*evt), 0);
 
   if (!evt) {
-    bpf_debug(
-        "URR: Ringbuf full - Usage Report dropped "
-        "SEID = %llu",
-        seid);
+    bpf_debug("URR: event ring full, SEID = %llu", key->seid);
     return;
   }
-
-  evt->seid          = seid;
-  evt->urr_id        = cfg->urr_id;
-  evt->trigger       = trigger;
-  evt->pad[0]        = 0;
-  evt->pad[1]        = 0;
-  evt->pad[2]        = 0;
-  evt->timestamp_ns  = now_ns;
-  evt->start_time_ns = cfg->monitoring_time_ns;
-  /*  Not an atomic read of the whole struct,
-   * but individual fields are atomically updated — slight inconsistency
-   * between fields is acceptable for reporting purposes.
-   */
-  /*
-   * Snapshot current counters. Not an atomic read of the whole struct,
-   * but individual fields are atomically updated — slight inconsistency
-   * between fields is acceptable for reporting purposes.
-   */
-  evt->vol.ul_bytes           = vol->ul_bytes;
-  evt->vol.dl_bytes           = vol->dl_bytes;
-  evt->vol.ul_packets         = vol->ul_packets;
-  evt->vol.dl_packets         = vol->dl_packets;
-  evt->vol.total_bytes        = vol->total_bytes;
-  evt->vol.total_packets      = vol->total_packets;
-  evt->vol.dropped_dl_bytes   = vol->dropped_dl_bytes;   /* §8.2.49 */
-  evt->vol.dropped_dl_packets = vol->dropped_dl_packets; /* §8.2.49 */
-
+  lim->armed  = 0;
+  evt->seid   = key->seid;
+  evt->urr_id = key->urr_id;
+  evt->pad    = 0;
   bpf_ringbuf_submit(evt, 0);
 
   bpf_debug(
-      "URR: Usage Report submitted - "
-      "trigger = 0x%02x, URR-ID = %u, SEID = %llu",
-      trigger, cfg->urr_id, seid);
-}
-
-/* ========================================================================== */
-/*                   THRESHOLD / QUOTA CHECK (§8.2.46-48)                     */
-/* ========================================================================== */
-
-/**
- * @brief Check volume thresholds, quotas, and time conditions
- *
- * Evaluates all configured Reporting Triggers (§8.2.53) and submits
- * Usage Report events when conditions are met. Returns true if the
- * packet should be dropped due to quota exhaustion.
- *
- * @param seid PFCP session ID
- * @param cfg URR configuration (thresholds, quotas, triggers)
- * @param vol Current volume counters
- * @param is_uplink Traffic direction
- * @param now_ns Current timestamp
- * @return true if packet should be dropped (quota exhausted)
- */
-static __always_inline bool urr_check_thresholds(
-    __u64 seid, struct urr_config* cfg, struct urr_volume* vol, bool is_uplink,
-    __u64 now_ns) {
-  bool should_drop = false;
-
-  /* -------------------------------------------------------------- */
-  /*  Volume Threshold (§8.2.48) — informational report             */
-  /* -------------------------------------------------------------- */
-  if (cfg->reporting_triggers & URR_TRIGGER_VOLTH) {
-    bool crossed = false;
-
-    if (cfg->volume_threshold_total > 0 &&
-        vol->total_bytes >= cfg->volume_threshold_total)
-      crossed = true;
-
-    if (is_uplink && cfg->volume_threshold_ul > 0 &&
-        vol->ul_bytes >= cfg->volume_threshold_ul)
-      crossed = true;
-
-    if (!is_uplink && cfg->volume_threshold_dl > 0 &&
-        vol->dl_bytes >= cfg->volume_threshold_dl)
-      crossed = true;
-
-    if (crossed) {
-      bpf_debug(
-          "URR: Volume Threshold crossed"
-          "SEID = %llu, total = %llu bytes",
-          seid, vol->total_bytes);
-      urr_submit_report(seid, cfg, vol, URR_TRIGGER_VOLTH, now_ns);
-    }
-  }
-
-  /* -------------------------------------------------------------- */
-  /*  Volume Quota (§8.2.46) — enforcement, may DROP                */
-  /* -------------------------------------------------------------- */
-  if (cfg->reporting_triggers & URR_TRIGGER_VOLQU) {
-    bool exhausted = false;
-
-    if (cfg->volume_quota_total > 0 &&
-        vol->total_bytes >= cfg->volume_quota_total)
-      exhausted = true;
-
-    if (is_uplink && cfg->volume_quota_ul > 0 &&
-        vol->ul_bytes >= cfg->volume_quota_ul)
-      exhausted = true;
-
-    if (!is_uplink && cfg->volume_quota_dl > 0 &&
-        vol->dl_bytes >= cfg->volume_quota_dl)
-      exhausted = true;
-
-    if (exhausted) {
-      bpf_debug(
-          "URR: Volume Quota exhausted "
-          "SEID = %llu - enforcing DROP",
-          seid);
-      urr_submit_report(seid, cfg, vol, URR_TRIGGER_VOLQU, now_ns);
-      should_drop = true;
-    }
-  }
-
-  /* -------------------------------------------------------------- */
-  /*  Time Threshold (§8.2.48) — informational report               */
-  /* -------------------------------------------------------------- */
-  if (cfg->reporting_triggers & URR_TRIGGER_TIMTH) {
-    if (cfg->time_threshold_ns > 0 && cfg->monitoring_time_ns > 0) {
-      __u64 elapsed = now_ns - cfg->monitoring_time_ns;
-
-      if (elapsed >= cfg->time_threshold_ns) {
-        bpf_debug(
-            "URR: Time Threshold reached "
-            "SEID = %llu, elapsed = %llu ns",
-            seid, elapsed);
-        urr_submit_report(seid, cfg, vol, URR_TRIGGER_TIMTH, now_ns);
-      }
-    }
-  }
-
-  /* -------------------------------------------------------------- */
-  /*  Periodic Reporting (§8.2.72)                                  */
-  /* -------------------------------------------------------------- */
-  if (cfg->reporting_triggers & URR_TRIGGER_PERIO) {
-    if (cfg->measurement_period_ns > 0) {
-      __u64 since_last = now_ns - cfg->last_report_ns;
-
-      if (since_last >= cfg->measurement_period_ns) {
-        bpf_debug("URR: Periodic Report SEID = %llu", seid);
-        urr_submit_report(seid, cfg, vol, URR_TRIGGER_PERIO, now_ns);
-
-        /*
-         * Update last_report_ns in-place. This is racy across CPUs
-         * but acceptable — worst case we get a duplicate periodic
-         * report, which userspace can deduplicate by timestamp.
-         */
-        cfg->last_report_ns = now_ns;
-      }
-    }
-  }
-
-  /* -------------------------------------------------------------- */
-  /*  Time Quota (§8.2.47) — V17.10.0 addition: enforce DROP        */
-  /* -------------------------------------------------------------- */
-  if (cfg->reporting_triggers & URR_TRIGGER_TIMQU) {
-    if (cfg->time_quota_ns > 0 && cfg->monitoring_time_ns > 0) {
-      __u64 elapsed = now_ns - cfg->monitoring_time_ns;
-
-      if (elapsed >= cfg->time_quota_ns) {
-        bpf_debug(
-            "URR: Time Quota exhausted (§8.2.47) "
-            "SEID = %llu, elapsed = %llu ns — enforcing DROP",
-            seid, elapsed);
-        urr_submit_report(seid, cfg, vol, URR_TRIGGER_TIMQU, now_ns);
-        should_drop = true;
-      }
-    }
-  }
-
-  /* -------------------------------------------------------------- */
-  /*  Dropped DL Traffic Threshold (§8.2.49) — V17.10.0 addition   */
-  /*                                                                */
-  /*  The dropped_dl_bytes / dropped_dl_packets counters in         */
-  /*  urr_volume are incremented by qer_apply.c (closed DL gate)   */
-  /*  and bar_apply.c (buffer overflow drops).  We read them here   */
-  /*  to evaluate the threshold and submit an informational report. */
-  /* -------------------------------------------------------------- */
-  if (cfg->reporting_triggers & URR_TRIGGER_DROTH) {
-    bool droth_crossed = false;
-
-    if (cfg->dropped_dl_threshold_bytes > 0 &&
-        vol->dropped_dl_bytes >= cfg->dropped_dl_threshold_bytes)
-      droth_crossed = true;
-
-    if (cfg->dropped_dl_threshold_pkts > 0 &&
-        vol->dropped_dl_packets >= cfg->dropped_dl_threshold_pkts)
-      droth_crossed = true;
-
-    if (droth_crossed) {
-      bpf_debug(
-          "URR: Dropped DL Threshold crossed (§8.2.49) "
-          "SEID = %llu, dropped_dl_bytes = %llu, dropped_dl_pkts = %llu",
-          seid, vol->dropped_dl_bytes, vol->dropped_dl_packets);
-      urr_submit_report(seid, cfg, vol, URR_TRIGGER_DROTH, now_ns);
-      /* Informational only — no DROP enforced for DROTH */
-    }
-  }
-
-  return should_drop;
+      "URR: watermark reached SEID = %llu URR-ID = %u", key->seid, key->urr_id);
 }
 
 /* ========================================================================== */
@@ -311,70 +124,65 @@ int urr_apply(struct xdp_md* ctx) {
   u64 seid    = pctx->seid;
   __u32 flags = pctx->rules_enabled;
 
-  /* ---------------------------------------------------------------- */
-  /*  Step 1: Lookup volume counters for this session (§8.2.45)      */
-  /* ---------------------------------------------------------------- */
-  struct urr_volume* vol = bpf_map_lookup_elem(&urr_volume_counters_map, &seid);
+  /* Traffic the FAR already drops is not usage. */
+  if (pctx->final_action == FINAL_ACTION_DROP) goto dispatch_next;
 
-  if (!vol) {
-    /*
-     * No volume counter entry means control plane didn't create one
-     * for this session. Skip measurement, continue forwarding.
-     */
+  /* ---------------------------------------------------------------- */
+  /*  Step 1: URR linked to the matched PDR (§8.2.54)                */
+  /* ---------------------------------------------------------------- */
+  struct pdrs_per_session pdr_key;
+  __builtin_memset(&pdr_key, 0, sizeof(pdr_key));
+  pdr_key.pdr_id = pctx->pdr_id;
+  pdr_key.seid   = seid;
+
+  struct rules_match_pdr* rules =
+      bpf_map_lookup_elem(&rules_match_pdr_map, &pdr_key);
+
+  if (!rules || rules->urr.urr_id == 0) {
+    /* Another PDR of the session carries the URR: nothing to count. */
     bpf_debug(
-        "URR: No volume counters for SEID = %llu - "
-        "skipping measurement",
-        seid);
+        "URR: PDR %u of SEID = %llu has no URR - skipping", pctx->pdr_id, seid);
+    goto dispatch_next;
+  }
+
+  struct urr_key key;
+  __builtin_memset(&key, 0, sizeof(key));
+  key.seid   = seid;
+  key.urr_id = rules->urr.urr_id;
+
+  /* ---------------------------------------------------------------- */
+  /*  Step 2: Quota exhausted -> drop, not counted (§5.2.2.3.1)       */
+  /* ---------------------------------------------------------------- */
+  struct urr_limit* lim = bpf_map_lookup_elem(&urr_limit_map, &key);
+
+  if (lim && lim->block) {
+    bpf_debug("URR: SEID = %llu URR-ID = %u blocked", seid, key.urr_id);
+    pctx->final_action = FINAL_ACTION_DROP;
     goto dispatch_next;
   }
 
   /* ---------------------------------------------------------------- */
-  /*  Step 2: Volume Measurement — update counters (§8.2.45)         */
+  /*  Step 3: Volume measurement (§8.2.44)                            */
   /* ---------------------------------------------------------------- */
+  struct urr_volume* vol = bpf_map_lookup_elem(&urr_volume_counters_map, &key);
+
+  if (!vol) {
+    bpf_debug(
+        "URR: No counters for SEID = %llu URR-ID = %u - skipping", seid,
+        key.urr_id);
+    goto dispatch_next;
+  }
+
   __u32 pkt_len  = (__u32) (ctx->data_end - ctx->data);
   bool is_uplink = IS_UPLINK(pctx->session_type);
 
-  urr_update_volume(vol, pkt_len, is_uplink);
-
-  bpf_debug("URR: Vol SEID=%llu +%u bytes", seid, pkt_len);
-  bpf_debug(
-      "URR: total=%llu bytes %llu pkts", vol->total_bytes, vol->total_packets);
+  urr_count(vol, pkt_len, is_uplink, bpf_ktime_get_ns());
 
   /* ---------------------------------------------------------------- */
-  /*  Step 3: Lookup URR configuration (thresholds, quotas)          */
+  /*  Step 4: Watermark armed by user space                           */
   /* ---------------------------------------------------------------- */
-  struct urr_config* cfg = bpf_map_lookup_elem(&urr_config_map, &seid);
-
-  if (!cfg) {
-    /*
-     * Volume counters exist but no config means measure-only mode —
-     * no thresholds or quotas to enforce. Userspace can poll the
-     * counters map directly.
-     */
-    bpf_debug(
-        "URR: No config for SEID = %llu - "
-        "measurement only, no thresholds ",
-        seid);
-    goto dispatch_next;
-  }
-
-  bpf_debug(
-      "URR: Config found - URR-ID = %u, triggers = 0x%02x", cfg->urr_id,
-      cfg->reporting_triggers);
-
-  /* ---------------------------------------------------------------- */
-  /*  Step 4: Check thresholds and enforce quotas (§8.2.46-48)       */
-  /* ---------------------------------------------------------------- */
-  __u64 now_ns = bpf_ktime_get_ns();
-
-  bool should_drop = urr_check_thresholds(seid, cfg, vol, is_uplink, now_ns);
-
-  if (should_drop) {
-    bpf_debug(
-        "URR: Quota exhausted - overriding to "
-        "FINAL_ACTION_DROP");
-    pctx->final_action = FINAL_ACTION_DROP;
-  }
+  if (lim && lim->armed && urr_watermark_reached(lim, vol))
+    urr_emit_event(lim, &key);
 
 dispatch_next:
   /* Dispatch to next enabled program: [MAR] → execute */

@@ -7,6 +7,9 @@
 #include "SessionProgramManager.h"
 #include "SignalHandler.h"
 #include <upf_xdp_user.h>
+#include "control/usage/N4UsageReportSender.h"
+#include "control/usage/UsageReportingService.h"
+#include "datapath/ebpf/urr/EbpfUsageDatapath.h"
 #include "logger.hpp"
 #include "Configuration.h"
 #include "upf_pipeline_config.h"  // PduSessionType, PipelineFeatureFlags, ProgIndex
@@ -163,6 +166,8 @@ void UserPlaneComponent::Setup(
 
   Logger::upf_app().info("Session Manager initialized");
 
+  if (flags.enable_urr) SetupUsageReporting();
+
   // Count loaded features
   int feature_count = 3;  // Core: session_lookup + pdr_match + far
   if (flags.enable_qer) feature_count++;
@@ -215,8 +220,52 @@ void UserPlaneComponent::Setup(
 }
 
 //------------------------------------------------------------------------------
+void UserPlaneComponent::SetupUsageReporting() {
+  auto urr_program = upf_xdp_program_->GetUrrProgram();
+  if (!urr_program) {
+    Logger::upf_app().warn("URR enabled but URRProgram not loaded");
+    return;
+  }
+
+  // Triggered reports go to the SMF of the session (CP F-SEID).
+  std::weak_ptr<SessionManager> sessions = session_manager_;
+  usage_sender_ = std::make_shared<upf::usage::N4UsageReportSender>(
+      [sessions](uint64_t up_seid) -> std::optional<pfcp::fseid_t> {
+        auto manager = sessions.lock();
+        auto session = manager ? manager->GetSession(up_seid) : nullptr;
+        if (!session) return std::nullopt;
+        return session->cp_fseid;
+      });
+
+  usage_clock_    = std::make_shared<upf::usage::SystemClock>();
+  usage_datapath_ = std::make_shared<upf::dp::ebpf::EbpfUsageDatapath>(
+      std::move(urr_program));
+  usage_service_ = std::make_shared<upf::usage::UsageReportingService>(
+      *usage_datapath_, *usage_sender_, *usage_clock_);
+
+  usage_datapath_->SetUsageEvents(usage_service_.get());
+  usage_service_->Start();
+  session_manager_->SetUsageReporting(usage_service_);
+  Logger::upf_app().info("Usage reporting started");
+}
+
+//------------------------------------------------------------------------------
+void UserPlaneComponent::TearDownUsageReporting() {
+  if (session_manager_) session_manager_->SetUsageReporting(nullptr);
+  if (usage_datapath_) usage_datapath_->SetUsageEvents(nullptr);
+  if (usage_service_) usage_service_->Stop();
+  usage_service_.reset();
+  usage_datapath_.reset();
+  usage_sender_.reset();
+  usage_clock_.reset();
+}
+
+//------------------------------------------------------------------------------
 void UserPlaneComponent::TearDown() {
   Logger::upf_app().info("Tearing down User Plane Component");
+
+  // Stop usage reporting before the maps it reads go away.
+  TearDownUsageReporting();
 
   // Remove all sessions from singleton
   SessionProgramManager::GetInstance().RemoveAllSessions();

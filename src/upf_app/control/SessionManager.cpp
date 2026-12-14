@@ -3,6 +3,8 @@
  */
 
 #include "SessionManager.h"
+#include "control/usage/UrrConversion.h"
+#include "control/usage/UsageReportingService.h"
 #include "SessionProgramManager.h"
 #include "rule_apply_error.h"
 #include <upf_xdp_user.h>
@@ -51,6 +53,30 @@ SessionManager::~SessionManager() {
   seid_to_session_.clear();
   Logger::upf_app().debug("Session Manager destroyed");
 }
+
+//------------------------------------------------------------------------------
+namespace {
+std::vector<upf::model::Urr> ModelUrrs(
+    const std::shared_ptr<pfcp::pfcp_session>& session) {
+  std::vector<upf::model::Urr> out;
+  for (const auto& urr : session->urrs)
+    if (urr && urr->urr_id.first) out.push_back(upf::usage::ToModelUrr(*urr));
+  return out;
+}
+
+/// URRs whose Create / Update URR carried a Volume or Time Quota: their
+/// quota count restarts (UsageReportingService::ApplyUrrs()).
+std::vector<uint32_t> UrrsWithNewQuota(
+    const itti_n4_session_modification_request* mod_req) {
+  std::vector<uint32_t> ids;
+  for (const auto& u : mod_req->pfcp_ies.update_urrs) {
+    pfcp::urr_id_t id;
+    if (u.get(id) && (u.volume_quota.first || u.time_quota.first))
+      ids.push_back(id.urr_id);
+  }
+  return ids;
+}
+}  // namespace
 
 //------------------------------------------------------------------------------
 // Session Lifecycle Management
@@ -153,6 +179,9 @@ SessionOperationResult SessionManager::CreateSession(
 
     // Create BPF pipeline
     session_program_manager_->CreatePipeline(session);
+
+    // Start measuring once the URR map entries exist.
+    if (usage_) usage_->ApplyUrrs(seid, ModelUrrs(session));
 
     Logger::upf_app().info(
         "[N4] Create Session: seid 0x%lx - eBPF data-path pipeline created "
@@ -341,6 +370,11 @@ SessionOperationResult SessionManager::DeleteSession(uint64_t seid) {
         "[eBPF] Remove Pipeline - Cleaning up pipeline for session " SEID_FMT,
         seid);
 
+    // Final usage reports (TERMR) before the counters go away.
+    std::vector<upf::model::UsageReport> usage_reports;
+    if (usage_) usage_reports = usage_->RemoveSession(seid);
+    pending_usage_reports_.erase(seid);
+
     session_program_manager_->RemovePipeline(seid);
 
     Logger::upf_app().info(
@@ -365,7 +399,9 @@ SessionOperationResult SessionManager::DeleteSession(uint64_t seid) {
         " - Session removed from registry",
         seid);
 
-    return SessionOperationResult(true, "Session deleted", seid);
+    SessionOperationResult result(true, "Session deleted", seid);
+    result.usage_reports = std::move(usage_reports);
+    return result;
 
   } catch (const std::exception& e) {
     Logger::upf_app().error(
@@ -382,6 +418,41 @@ std::shared_ptr<pfcp::pfcp_session> SessionManager::GetSession(
   std::lock_guard<std::mutex> lock(sessions_mutex_);
   auto it = seid_to_session_.find(seid);
   return (it != seid_to_session_.end()) ? it->second : nullptr;
+}
+
+//------------------------------------------------------------------------------
+void SessionManager::SetUsageReporting(
+    std::shared_ptr<upf::usage::UsageReportingService> usage) {
+  usage_ = std::move(usage);
+}
+
+//------------------------------------------------------------------------------
+std::vector<upf::model::UsageReport>
+SessionManager::TakeModificationUsageReports(
+    uint64_t seid, const itti_n4_session_modification_request* mod_req) {
+  std::vector<upf::model::UsageReport> reports;
+  std::lock_guard<std::mutex> lock(sessions_mutex_);
+
+  auto it = pending_usage_reports_.find(seid);
+  if (it != pending_usage_reports_.end()) {
+    reports = std::move(it->second);
+    pending_usage_reports_.erase(it);
+  }
+  if (!usage_ || !mod_req) return reports;
+
+  // Query URR (§7.5.4.10) or Query All URRs (PFCPSMReq-Flags QAURR).
+  const auto& ies = mod_req->pfcp_ies;
+  std::vector<upf::model::UsageReport> queried;
+  if (ies.pfcpsmreq_flags.first && ies.pfcpsmreq_flags.second.qaurr) {
+    queried = usage_->Query(seid, {});
+  } else if (!ies.query_urrs.empty()) {
+    std::vector<uint32_t> ids;
+    for (const auto& q : ies.query_urrs)
+      if (q.urr_id.first) ids.push_back(q.urr_id.second.urr_id);
+    queried = usage_->Query(seid, ids);
+  }
+  reports.insert(reports.end(), queried.begin(), queried.end());
+  return reports;
 }
 
 //------------------------------------------------------------------------------
@@ -533,6 +604,15 @@ SessionOperationResult SessionManager::ModifySession(
     Logger::upf_app().debug(
         "[N4] Session Modification: seid 0x%lx - Applying pipeline updates",
         seid);
+
+    // Usage reporting first: removed URRs are reported while the datapath
+    // still has their counters (UpdateSession removes them).
+    if (usage_) {
+      auto removed = usage_->ApplyUrrs(
+          seid, ModelUrrs(session), UrrsWithNewQuota(mod_req));
+      auto& pending = pending_usage_reports_[seid];
+      pending.insert(pending.end(), removed.begin(), removed.end());
+    }
 
     auto result = UpdateSession(session);
 
@@ -1751,8 +1831,8 @@ bool SessionManager::UpdateUrr(
       return false;
     }
 
-    // ModifyPipeline repopulates urr_config_map (BPF_ANY) while preserving
-    // urr_volume_counters_map counters (BPF_NOEXIST in PopulateUrrConfigMap)
+    // ModifyPipeline keeps the URR's urr_limit_map and
+    // urr_volume_counters_map counters (URRProgram::Setup)
     session_program_manager_->ModifyPipeline(session);
 
     Logger::upf_app().info("Updated URR %u in session " SEID_FMT, urr_id, seid);
@@ -2107,7 +2187,7 @@ size_t SessionManager::HandleMarRemoval(
 //------------------------------------------------------------------------------
 // §7.5.4.4 Update URR — Table 7.5.4.4-1
 // Applies updated reporting triggers, thresholds, quotas, and timing fields.
-// Volume counters in urr_volume_counters_map are preserved (BPF_NOEXIST write).
+// Volume counters in urr_volume_counters_map are preserved (URRProgram::Setup).
 size_t SessionManager::HandleUrrUpdates(
     std::shared_ptr<pfcp::pfcp_session> session,
     itti_n4_session_modification_request* mod_req) {

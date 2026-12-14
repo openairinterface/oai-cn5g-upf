@@ -97,7 +97,7 @@ class SessionProgramManager {
    *
    * Cleans up all BPF maps for this session:
    * - session_rules_enabled_map (tail call skip-chain flags)
-   * - urr_config_map, urr_volume_counters_map (usage reporting state)
+   * - urr_limit_map, urr_volume_counters_map (usage reporting state)
    * - bar_config_map, bar_state_map (buffering state)
    * - mar_rules_map (ATSSS steering)
    * - QER TC-BPF program (if instantiated)
@@ -284,7 +284,7 @@ class SessionProgramManager {
    * - Converts all associated rules (FAR/QER/URR/BAR/MAR) to BPF structs
    * - Stores complete rule set in rules_match_pdr_map (shared by IP and
    *   ETH PDU sessions, both keyed by SEID)
-   * - Populates dedicated config maps (urr_config_map, bar_config_map,
+   * - Populates dedicated config maps (urr_limit_map, bar_config_map,
    *   mar_rules_map) and initializes runtime state maps
    * - Launches async ARP resolution for N3/N6 endpoints
    *
@@ -512,26 +512,6 @@ class SessionProgramManager {
       std::shared_ptr<pfcp::pfcp_mar>& out_mar) const;
 
   // Dedicated BPF map population (runtime state initialization)
-  /**
-   * @brief Populate urr_config_map and initialize urr_volume_counters_map
-   *
-   * Stores the URR configuration in the BPF urr_config_map (key: SEID)
-   * and initializes the volume counters in urr_volume_counters_map to zero
-   * (using BPF_NOEXIST to avoid overwriting active measurements).
-   *
-   * The data path (urr_apply.c) reads urr_config_map for thresholds
-   * and updates urr_volume_counters_map atomically per packet.
-   *
-   * @param xdp_program XDP program containing the BPF maps
-   * @param seid Session Endpoint Identifier (map key)
-   * @param urr_config Converted URR configuration to store
-   *
-   * @see 3GPP TS 29.244 Section 8.2.44-48 - URR IEs
-   */
-  void PopulateUrrConfigMap(
-      std::shared_ptr<UPF_XDPProgram> xdp_program, uint64_t seid,
-      const struct pfcp_urr& urr_config);
-
   /**
    * @brief Populate bar_config_map and initialize bar_state_map
    *
