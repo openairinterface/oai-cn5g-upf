@@ -1763,20 +1763,19 @@ void pfcp_switch::handle_pfcp_session_establishment_request(
             break;
           }
 
-          // QERs are parsed whenever QoS is enabled, for either datapath.
-          // The simple switch enforces the Maximum Bitrate with a token bucket
-          // on TC egress (see qos_mbr.hpp); it used to skip QER IEs entirely
-          // because only the BPF datapath could act on them.
-          if (upf_cfg.enable_qos) {
-            pfcp::qer_id_t qer_id = {};
-            if (cr_pdr.get(qer_id)) {
-              pfcp::create_qer cr_qer = {};
-              if (not req->pfcp_ies.get(qer_id, cr_qer)) {
-                cause.cause_value         = CAUSE_VALUE_CONDITIONAL_IE_MISSING;
-                offending_ie.offending_ie = PFCP_IE_CREATE_QER;
-              }
-              session->create(cr_qer, cause, offending_ie.offending_ie);
+          // QERs are stored whatever enable_qos says: a downlink PDR has no
+          // QFI of its own, and the QER is where the UPF finds the QFI to put
+          // in the G-PDU's PDU Session Container (TS 29.244 §8.2.89).
+          // enable_qos only decides whether the gate and the MBR are enforced
+          // (BPF: RULE_QER_ENABLED; simple switch: apply_qos_mbr).
+          pfcp::qer_id_t qer_id = {};
+          if (cr_pdr.get(qer_id)) {
+            pfcp::create_qer cr_qer = {};
+            if (not req->pfcp_ies.get(qer_id, cr_qer)) {
+              cause.cause_value         = CAUSE_VALUE_CONDITIONAL_IE_MISSING;
+              offending_ie.offending_ie = PFCP_IE_CREATE_QER;
             }
+            session->create(cr_qer, cause, offending_ie.offending_ie);
           }
 
           if (not session->create(
@@ -2014,31 +2013,29 @@ void pfcp_switch::handle_pfcp_session_modification_request(
       }
     }
 
-    // ---- Remove QERs (BPF only) ---------------------------------------------
-    // Both datapaths handle QERs: BPF via qer_config_map, the simple switch
-    // via a token bucket (see apply_qos_mbr).
-    if (upf_cfg.enable_qos) {
-      if (cause.cause_value == CAUSE_VALUE_REQUEST_ACCEPTED) {
-        for (auto it : req->pfcp_ies.remove_qers) {
-          // Only the BPF datapath has a SessionManager to call: it is null
-          // under the simple switch, so calling through it segfaults. The
-          // rule removal below is what both datapaths share.
-          if (isBpfAccelerationEnabled) {
-            Logger::upf_app().info("Modify datapath: remove(qer)");
-            call_datapath(
-                nullptr, req, nullptr, session, session_manager,
-                &SessionManager::ModifySession);
-          }
-          remove_qer& qer = it;
+    // ---- Remove QERs -------------------------------------------------------
+    // QERs are stored whatever enable_qos says (see the establishment path),
+    // so they are removed the same way.
+    if (cause.cause_value == CAUSE_VALUE_REQUEST_ACCEPTED) {
+      for (auto it : req->pfcp_ies.remove_qers) {
+        // Only the BPF datapath has a SessionManager to call: it is null
+        // under the simple switch, so calling through it segfaults. The
+        // rule removal below is what both datapaths share.
+        if (isBpfAccelerationEnabled) {
+          Logger::upf_app().info("Modify datapath: remove(qer)");
+          call_datapath(
+              nullptr, req, nullptr, session, session_manager,
+              &SessionManager::ModifySession);
+        }
+        remove_qer& qer = it;
 
-          if (not session->remove(qer, cause, offending_ie.offending_ie)) {
-            if (cause.cause_value ==
-                CAUSE_VALUE_RULE_CREATION_MODIFICATION_FAILURE) {
-              failed_rule.rule_id_type  = FAILED_RULE_ID_TYPE_QER;
-              failed_rule.rule_id_value = qer.qer_id.second.qer_id;
-              resp->pfcp_ies.set(failed_rule);
-              break;
-            }
+        if (not session->remove(qer, cause, offending_ie.offending_ie)) {
+          if (cause.cause_value ==
+              CAUSE_VALUE_RULE_CREATION_MODIFICATION_FAILURE) {
+            failed_rule.rule_id_type  = FAILED_RULE_ID_TYPE_QER;
+            failed_rule.rule_id_value = qer.qer_id.second.qer_id;
+            resp->pfcp_ies.set(failed_rule);
+            break;
           }
         }
       }
@@ -2159,16 +2156,14 @@ void pfcp_switch::handle_pfcp_session_modification_request(
       }
     }
 
-    // ---- Create QERs (BPF only) ---------------------------------------------
-    // Both datapaths handle QERs: BPF via qer_config_map, the simple switch
-    // via a token bucket (see apply_qos_mbr).
-    if (upf_cfg.enable_qos) {
-      if (cause.cause_value == CAUSE_VALUE_REQUEST_ACCEPTED) {
-        for (auto it : req->pfcp_ies.create_qers) {
-          create_qer& cr_qer = it;
-          if (not session->create(cr_qer, cause, offending_ie.offending_ie)) {
-            break;
-          }
+    // ---- Create QERs -------------------------------------------------------
+    // Stored whatever enable_qos says: the downlink QFI comes from the QER
+    // (see the establishment path). enable_qos only gates enforcement.
+    if (cause.cause_value == CAUSE_VALUE_REQUEST_ACCEPTED) {
+      for (auto it : req->pfcp_ies.create_qers) {
+        create_qer& cr_qer = it;
+        if (not session->create(cr_qer, cause, offending_ie.offending_ie)) {
+          break;
         }
       }
     }
@@ -2241,17 +2236,15 @@ void pfcp_switch::handle_pfcp_session_modification_request(
           resp->pfcp_ies.set(failed_rule);
         }
       }
-      // Both datapaths handle QERs -- see the Create QER block above.
-      if (upf_cfg.enable_qos) {
-        for (auto it : req->pfcp_ies.update_qers) {
-          update_qer& qer     = it;
-          uint8_t cause_value = CAUSE_VALUE_REQUEST_ACCEPTED;
-          if (not session->update(qer, cause_value)) {
-            failed_rule_id_t failed_rule = {};
-            failed_rule.rule_id_type     = FAILED_RULE_ID_TYPE_QER;
-            failed_rule.rule_id_value    = qer.qer_id.second.qer_id;
-            resp->pfcp_ies.set(failed_rule);
-          }
+      // QERs are kept whatever enable_qos says -- see the Create QER block.
+      for (auto it : req->pfcp_ies.update_qers) {
+        update_qer& qer     = it;
+        uint8_t cause_value = CAUSE_VALUE_REQUEST_ACCEPTED;
+        if (not session->update(qer, cause_value)) {
+          failed_rule_id_t failed_rule = {};
+          failed_rule.rule_id_type     = FAILED_RULE_ID_TYPE_QER;
+          failed_rule.rule_id_value    = qer.qer_id.second.qer_id;
+          resp->pfcp_ies.set(failed_rule);
         }
       }
 
