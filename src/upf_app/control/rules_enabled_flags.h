@@ -39,7 +39,8 @@
   *
   *  Relevant IEs (3GPP TS 29.244 V17.10.0):
   *    §8.2.57  BAR ID                          (Mandatory — Table 7.5.2.6-1)
-  *    §8.2.28  Downlink Data Notification Delay (Optional — N4 only)
+  *    §8.2.28  Downlink Data Notification Delay (Optional — N4 only;
+  *             not applied, DDND not advertised)
   *    §8.2.100 Suggested Buffering Packets Count (Optional — Sxb/Sxc/N4)
   */
  #define RULE_BAR_ENABLED (1U << 2)

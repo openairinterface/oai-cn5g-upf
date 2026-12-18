@@ -4,9 +4,14 @@
 
 #include "pfcp_pdr.hpp"
 
+#include <cinttypes>
+
 #include "common_defs.h"
+#include "dl_packet_buffer.hpp"
 #include "endian.h"
 #include "pfcp_pdr.hpp"
+#include "pfcp_switch.hpp"
+#include "upf_dldr_report.hpp"
 #include "upf_n4.hpp"
 #include "logger.hpp"
 #include "upf_config.hpp"
@@ -14,8 +19,8 @@
 using namespace pfcp;
 using namespace oai::upf::app;
 
-extern upf_n4* upf_n4_inst;
 extern oai::config::upf_config upf_cfg;
+extern pfcp_switch* pfcp_switch_inst;
 
 //------------------------------------------------------------------------------
 // 3GPP TS 29.244 V17.10.0 §8.2.2 — PDI source interface = ACCESS (uplink
@@ -155,46 +160,60 @@ bool pfcp_pdr::update(
 }
 
 //------------------------------------------------------------------------------
-void pfcp_pdr::buffering_requested(
-    const char* buffer, const std::size_t num_bytes) {
-  Logger::upf_n4().warn("TODO pfcp_pdr::buffering_requested()");
-  /*
-    // TODO find smarter solution
-    char filename[] = "/tmp/buff_pdrzzzxxxyyy.XXXXXX";
-    int fd = mkstemp(filename);
-
-    if (fd == -1) return 1;
-    write(fd, buffer, num_bytes);
-
-    close(fd);
-    unlink(filename);
-    num_packets++
-   */
+bool pfcp_pdr::buffering_requested(
+    oai::upf::dl_packet_buffer& dl_buffer, const char* buffer,
+    const std::size_t num_bytes) {
+  // With buffering off the caller drops the packet. Return before taking a
+  // lock, allocating or even reading the clock.
+  if (!dl_buffer.enabled()) return false;
+  const bool held = dl_buffer.enqueue(
+      local_seid, rule_uid, pdr_id.rule_id,
+      reinterpret_cast<const uint8_t*>(buffer), num_bytes);
+  Logger::pfcp_switch().trace(
+      "DL PDR %u (uid %" PRIu64 "): %zu bytes %s", pdr_id.rule_id, rule_uid,
+      num_bytes, held ? "buffered" : "refused by the DL buffer");
+  return held;
 }
 
 //------------------------------------------------------------------------------
-// 3GPP TS 29.244 V17.10.0 §8.2.21 — Report Type IE, DLDR flag.
-// Sends a PFCP Session Report Request to the CP function when the first DL
-// packet arrives and the CP has requested notification (nocp flag).
+// Downlink Data Report on the first DL packet after the notification latch
+// was cleared: see notify_cp_requested() in pfcp_pdr.hpp.
 
 //------------------------------------------------------------------------------
 void pfcp_pdr::notify_cp_requested(
+    oai::upf::dl_packet_buffer& dl_buffer,
     std::shared_ptr<pfcp::pfcp_session> session) {
-  if (not notified_cp) {
-    Logger::upf_n4().trace("notify_cp_requested()");
-    notified_cp = true;
+  // Several DL threads can match this PDR at once; exactly one sets the
+  // notification latch and reports. While the latch is set (the normal state
+  // during buffering), the plain load returns early and skips the
+  // compare-and-swap, which would take the cache line exclusive on every
+  // packet. Only the compare-and-swap sets the latch.
+  if (notified_cp.load(std::memory_order_relaxed)) return;
+  bool expected = false;
+  if (!notified_cp.compare_exchange_strong(expected, true)) return;
+  Logger::upf_n4().trace("notify_cp_requested()");
 
-    pfcp::pfcp_session_report_request h;
+  // Built by the shared helper, so that the eBPF datapath sends exactly the
+  // same message (see upf_dldr_report.hpp). tx_qfi is the QFI this rule
+  // writes into downlink GTP-U packets (-1 if none). The report includes it so
+  // that the SMF knows which QoS flow the waiting data belongs to.
+  pfcp::pfcp_session_report_request h =
+      oai::upf::app::make_dldr_report(pdr_id, tx_qfi);
 
-    pfcp::report_type_t report = {};
-    report.dldr = 1;  // Downlink Data Report — Report Type §8.2.21
-
-    pfcp::downlink_data_report dl_data_report;
-    dl_data_report.set(pdr_id);
-
-    h.set(report);
-    h.set(dl_data_report);
-
-    upf_n4_inst->send_n4_msg(session->cp_fseid, h);
-  }
+  // A Session Modification, handled on another thread (TASK_UPF_APP), can
+  // change cp_fseid while this DL thread reads it, so get_cp_fseid() copies
+  // it under a lock. get_cp_fseid_by_up_seid() also locks, but it would open
+  // a second RCU read section on this thread, and closing that one would also
+  // end the section this DL path is still inside.
+  if (upf_n4::enqueue_session_report_request(
+          pfcp_switch_inst->get_cp_fseid(*session), h,
+          dl_data_report_origin{local_seid, pdr_id.rule_id}) ==
+      session_report_enqueue_result::queued)
+    return;
+  // The report was not queued (the reason is already logged). Keep the
+  // notification latch set, or every packet would retry and log; the next DL
+  // buffer tick re-arms it. If the retry mark cannot be stored, re-arm the
+  // latch now.
+  if (!dl_buffer.mark_report_failed(local_seid, pdr_id.rule_id))
+    notified_cp.store(false);
 }
